@@ -303,23 +303,22 @@ class UnigrafServer(usb_tester_service_pb2_grpc.UsbTesterServiceServicer):
         with self._device_access(serial) as dev:
             active_port = dev.hw.update_active_port()
 
-            # TODO(b/441683499): rework this API so we don't have to do hacky
-            # things like this.
-            to_set = request.port_id + 1
-
-            if active_port != to_set:
-                # TODO (b/450467364): remove this workaround when the FW fixes
-                # it.
-                dev.dp.hpd_vdm_irq_control()
-                set_status = dev.hw.select_active_port(
-                    arg=to_set,
-                )
-                time.sleep(constants.UTC_274_STABILITY_S)
-
-            time.sleep(1)
             if request.state == usb_tester_service_pb2.PORT_STATE_OFF:
-                dev.hw.select_active_port(0)
-                time.sleep(constants.UTC_274_STABILITY_S)
+                if active_port != 0:
+                    set_status = dev.hw.select_active_port(0)
+                    time.sleep(constants.UTC_274_STABILITY_S)
+            else:
+                # TODO(b/441683499): rework this API so we don't have to do
+                # hacky things like this.
+                to_set = request.port_id + 1
+                if active_port != to_set:
+                    # TODO (b/450467364): remove this workaround when the FW
+                    # fixes it.
+                    dev.dp.hpd_vdm_irq_control()
+                    set_status = dev.hw.select_active_port(
+                        arg=to_set,
+                    )
+                    time.sleep(constants.UTC_274_STABILITY_S)
 
         reply = usb_tester_service_pb2.SetActivePortReply(
             err_code=set_status,

@@ -252,6 +252,80 @@ class TestUnigrafServer(unittest.TestCase):
                 reply.pin_mode, usb_tester_service_pb2.PIN_ASSIGNMENT_NOT_SET
             )
 
+    @unittest.mock.patch("utc274.server.time.sleep")
+    def test_set_active_port_off_when_already_inactive(
+        self, mock_sleep: unittest.mock.MagicMock
+    ) -> None:
+        """Test PORT_STATE_OFF does not pulse Port 1 when already inactive."""
+        self.mock_device.hw.update_active_port.return_value = 0
+
+        with self._open_tester_context(FAKE_SERIAL_UTC):
+            request = usb_tester_service_pb2.SetActivePortRequest(
+                id=FAKE_SERIAL_UTC,
+                port_id=0,
+                state=usb_tester_service_pb2.PORT_STATE_OFF,
+            )
+            reply = self.server.SetActivePort(request, None)
+
+            self.mock_device.hw.update_active_port.assert_called_once()
+            self.mock_device.dp.hpd_vdm_irq_control.assert_not_called()
+            self.mock_device.hw.select_active_port.assert_not_called()
+            mock_sleep.assert_not_called()
+            self.assertEqual(reply.err_code, 0)
+
+    @unittest.mock.patch("utc274.server.time.sleep")
+    def test_set_active_port_off_when_port_active(
+        self, mock_sleep: unittest.mock.MagicMock
+    ) -> None:
+        """Test PORT_STATE_OFF directly turns off active port 1 or 2."""
+        for active_port in (1, 2):
+            with self.subTest(active_port=active_port):
+                self.mock_device.reset_mock()
+                mock_sleep.reset_mock()
+                self.mock_device.hw.update_active_port.return_value = (
+                    active_port
+                )
+                self.mock_device.hw.select_active_port.return_value = 0
+
+                with self._open_tester_context(FAKE_SERIAL_UTC):
+                    request = usb_tester_service_pb2.SetActivePortRequest(
+                        id=FAKE_SERIAL_UTC,
+                        port_id=0,
+                        state=usb_tester_service_pb2.PORT_STATE_OFF,
+                    )
+                    reply = self.server.SetActivePort(request, None)
+
+                    self.mock_device.hw.update_active_port.assert_called_once()
+                    self.mock_device.dp.hpd_vdm_irq_control.assert_not_called()
+                    select_port = self.mock_device.hw.select_active_port
+                    select_port.assert_called_once_with(0)
+                    mock_sleep.assert_called_once()
+                    self.assertEqual(reply.err_code, 0)
+
+    @unittest.mock.patch("utc274.server.time.sleep")
+    def test_set_active_port_on(
+        self, mock_sleep: unittest.mock.MagicMock
+    ) -> None:
+        """Test PORT_STATE_ON activates the requested port and sends HPD."""
+        self.mock_device.hw.update_active_port.return_value = 0
+        self.mock_device.hw.select_active_port.return_value = 0
+
+        with self._open_tester_context(FAKE_SERIAL_UTC):
+            request = usb_tester_service_pb2.SetActivePortRequest(
+                id=FAKE_SERIAL_UTC,
+                port_id=1,
+                state=usb_tester_service_pb2.PORT_STATE_ON,
+            )
+            reply = self.server.SetActivePort(request, None)
+
+            self.mock_device.hw.update_active_port.assert_called_once()
+            self.mock_device.dp.hpd_vdm_irq_control.assert_called_once()
+            self.mock_device.hw.select_active_port.assert_called_once_with(
+                arg=2
+            )
+            mock_sleep.assert_called_once()
+            self.assertEqual(reply.err_code, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
