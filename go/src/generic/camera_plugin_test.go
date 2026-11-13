@@ -6,10 +6,13 @@ package generic
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"strings"
+	"syscall"
 	"testing"
 
 	"go.chromium.org/chromiumos/config/go/test/lab/api/passport"
@@ -124,6 +127,27 @@ func TestBuildFFmpegVideoArgs(t *testing.T) {
 				if !strings.Contains(got, want) {
 					t.Errorf("buildFFmpegVideoArgs() = %q, missing %q", got, want)
 				}
+			}
+		})
+	}
+}
+
+func TestIsBusyError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "direct EBUSY", err: syscall.EBUSY, want: true},
+		{name: "wrapped EBUSY", err: fmt.Errorf("start streaming: %w", syscall.EBUSY), want: true},
+		{name: "string EBUSY", err: errors.New("ioctl: device or resource busy"), want: true},
+		{name: "other error", err: errors.New("permission denied"), want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isBusyError(tc.err); got != tc.want {
+				t.Errorf("isBusyError(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}

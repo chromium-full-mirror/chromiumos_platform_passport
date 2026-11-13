@@ -10,10 +10,12 @@ import (
 	"log"
 	"log/slog"
 	"net"
+	"time"
 
 	"go.chromium.org/chromiumos/config/go/test/lab/api/passport"
 	"go.chromium.org/chromiumos/test/util/portdiscovery"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
 )
 
@@ -23,6 +25,11 @@ func InitializeGRPCServer(ctx context.Context) (*grpc.Server, error) {
 	var serverOpts []grpc.ServerOption
 	serverOpts = append(serverOpts, grpc.MaxRecvMsgSize(256*1024*1024))
 	serverOpts = append(serverOpts, grpc.MaxSendMsgSize(256*1024*1024))
+	// Ping idle connections so that hours-long streams notice dead clients.
+	serverOpts = append(serverOpts, grpc.KeepaliveParams(keepalive.ServerParameters{
+		Time:    30 * time.Second,
+		Timeout: 10 * time.Second,
+	}))
 	server := grpc.NewServer(serverOpts...)
 
 	// Register reflection service to help query/debug services.
@@ -89,7 +96,26 @@ func Serve(ctx context.Context, server *grpc.Server, port int) error {
 		return fmt.Errorf("grpc server error: %w", err)
 	case <-ctx.Done():
 		slog.Info("Stopping gRPC server gracefully")
-		server.GracefulStop()
+		done := make(chan struct{})
+		go func() {
+			server.GracefulStop()
+			close(done)
+		}()
+		gracefulTimer := time.NewTimer(5 * time.Second)
+		defer gracefulTimer.Stop()
+		select {
+		case <-done:
+		case <-gracefulTimer.C:
+			slog.Warn("Graceful stop timed out, forcing gRPC server stop")
+			server.Stop()
+			stopTimer := time.NewTimer(10 * time.Second)
+			defer stopTimer.Stop()
+			select {
+			case <-done:
+			case <-stopTimer.C:
+				slog.Warn("Active RPC handlers did not exit within 10s after forced stop")
+			}
+		}
 		return nil
 	}
 }

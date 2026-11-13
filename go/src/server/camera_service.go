@@ -8,14 +8,23 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
+	"time"
 
 	"go.chromium.org/chromiumos/config/go/test/lab/api/passport"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+// MaxStreamDuration is the longest StreamVideo stream the server allows. It is
+// also used when a request does not set max_duration.
+const MaxStreamDuration = 12 * time.Hour
 
 // cameraServiceServer implements api/passport.CameraServiceServer and wraps individual
 // camera plugins.
 type cameraServiceServer struct {
 	passport.UnimplementedCameraServiceServer
+	mu sync.RWMutex
 	// Maps individual cameras to their controlling cameraMap.
 	cameraMap map[string]CameraPlugin
 	// All registered plugins.
@@ -98,9 +107,29 @@ func (s *cameraServiceServer) CaptureVideo(req *passport.CaptureVideoRequest, st
 	return p.CaptureVideo(req, stream)
 }
 
+// StreamVideo streams live JPEG frames from a single camera.
+func (s *cameraServiceServer) StreamVideo(req *passport.StreamVideoRequest, stream passport.CameraService_StreamVideoServer) error {
+	slog.Info("Received passport.StreamVideoRequest", "req", req)
+	if req.GetDeviceId() == "" {
+		return status.Errorf(codes.InvalidArgument, "device_id is required")
+	}
+	if d := req.GetMaxDuration().AsDuration(); d < 0 || d > MaxStreamDuration {
+		return status.Errorf(codes.InvalidArgument, "max_duration %v must be between 0 and %v", d, MaxStreamDuration)
+	}
+
+	p, err := s.pluginForCamera(stream.Context(), req.GetDeviceId())
+	if err != nil {
+		return fmt.Errorf("failed to fetch plugin for camera %q: %w", req.GetDeviceId(), err)
+	}
+	return p.StreamVideo(req, stream)
+}
+
 // pluginForCamera gets the plugin that controls a specific camera.
 func (s *cameraServiceServer) pluginForCamera(ctx context.Context, id string) (CameraPlugin, error) {
-	if c, ok := s.cameraMap[id]; ok {
+	s.mu.RLock()
+	c, ok := s.cameraMap[id]
+	s.mu.RUnlock()
+	if ok {
 		return c, nil
 	}
 
@@ -108,7 +137,10 @@ func (s *cameraServiceServer) pluginForCamera(ctx context.Context, id string) (C
 		return nil, fmt.Errorf("failed to refresh switches: %w", err)
 	}
 
-	if c, ok := s.cameraMap[id]; ok {
+	s.mu.RLock()
+	c, ok = s.cameraMap[id]
+	s.mu.RUnlock()
+	if ok {
 		return c, nil
 	}
 
@@ -139,6 +171,8 @@ func (s *cameraServiceServer) refreshCameras(ctx context.Context, req *passport.
 	}
 
 	slog.Info("Found cameras", "count", len(cameras), "cameras", cameras)
+	s.mu.Lock()
 	s.cameraMap = cameraMap
+	s.mu.Unlock()
 	return cameras, nil
 }

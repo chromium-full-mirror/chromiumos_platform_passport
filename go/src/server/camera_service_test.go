@@ -7,11 +7,16 @@ package server
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"go.chromium.org/chromiumos/config/go/test/lab/api/passport"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 type mockCaptureVideoServer struct {
@@ -49,10 +54,23 @@ func (m *mockCaptureVideoServer) RecvMsg(interface{}) error {
 	return nil
 }
 
+type mockStreamVideoServer struct {
+	passport.CameraService_StreamVideoServer
+	ctx context.Context
+}
+
+func (m *mockStreamVideoServer) Context() context.Context {
+	if m.ctx != nil {
+		return m.ctx
+	}
+	return context.Background()
+}
+
 type getCamerasFunc func(ctx context.Context, req *passport.GetCamerasRequest) (*passport.GetCamerasResponse, error)
 type getAvgPixelFunc func(ctx context.Context, req *passport.GetAveragePixelRequest) (*passport.GetAveragePixelResponse, error)
 type analyzeImageHSVFunc func(ctx context.Context, req *passport.AnalyzeHSVRequest) (*passport.AnalyzeHSVResponse, error)
 type captureVideoFunc func(req *passport.CaptureVideoRequest, stream passport.CameraService_CaptureVideoServer) error
+type streamVideoFunc func(*passport.StreamVideoRequest, passport.CameraService_StreamVideoServer) error
 
 // mockCameraPlugin is mock camera plugin.
 type mockCameraPlugin struct {
@@ -61,6 +79,7 @@ type mockCameraPlugin struct {
 	getAvgPixel     getAvgPixelFunc
 	analyzeImageHSV analyzeImageHSVFunc
 	captureVideo    captureVideoFunc
+	streamVideo     streamVideoFunc
 }
 
 func (m *mockCameraPlugin) GetCameras(ctx context.Context, req *passport.GetCamerasRequest) (*passport.GetCamerasResponse, error) {
@@ -87,6 +106,13 @@ func (m *mockCameraPlugin) AnalyzeImageHSV(ctx context.Context, req *passport.An
 func (m *mockCameraPlugin) CaptureVideo(req *passport.CaptureVideoRequest, stream passport.CameraService_CaptureVideoServer) error {
 	if m.captureVideo != nil {
 		return m.captureVideo(req, stream)
+	}
+	return nil
+}
+
+func (m *mockCameraPlugin) StreamVideo(req *passport.StreamVideoRequest, stream passport.CameraService_StreamVideoServer) error {
+	if m.streamVideo != nil {
+		return m.streamVideo(req, stream)
 	}
 	return nil
 }
@@ -453,4 +479,87 @@ func TestCaptureVideo(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStreamVideo(t *testing.T) {
+	busyErr := status.Error(codes.FailedPrecondition, "camera busy")
+	tests := []struct {
+		name         string
+		req          *passport.StreamVideoRequest
+		pluginErr    error
+		wantCode     codes.Code
+		wantDelegate bool
+	}{
+		{name: "EmptyDeviceId", req: &passport.StreamVideoRequest{}, wantCode: codes.InvalidArgument},
+		{name: "MaxDurationTooLong", req: &passport.StreamVideoRequest{DeviceId: "camera1", MaxDuration: durationpb.New(MaxStreamDuration + time.Nanosecond)}, wantCode: codes.InvalidArgument},
+		{name: "MaxDurationNegative", req: &passport.StreamVideoRequest{DeviceId: "camera1", MaxDuration: durationpb.New(-time.Second)}, wantCode: codes.InvalidArgument},
+		{name: "MaxDurationAtLimit", req: &passport.StreamVideoRequest{DeviceId: "camera1", MaxDuration: durationpb.New(MaxStreamDuration)}, wantCode: codes.OK, wantDelegate: true},
+		{name: "UnknownCamera", req: &passport.StreamVideoRequest{DeviceId: "camera4"}, wantCode: codes.Unknown},
+		{name: "PluginError", req: &passport.StreamVideoRequest{DeviceId: "camera1"}, pluginErr: busyErr, wantCode: codes.FailedPrecondition, wantDelegate: true},
+		{name: "HappyPath", req: &passport.StreamVideoRequest{DeviceId: "camera1", MaxDuration: durationpb.New(time.Minute), Width: 1280, Height: 720}, wantCode: codes.OK, wantDelegate: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotReq *passport.StreamVideoRequest
+			var gotStream passport.CameraService_StreamVideoServer
+			service := &cameraServiceServer{
+				cameraMap: make(map[string]CameraPlugin),
+				plugins: []CameraPlugin{&mockCameraPlugin{
+					getCameras: replyWithCameras("camera1"),
+					streamVideo: func(req *passport.StreamVideoRequest, stream passport.CameraService_StreamVideoServer) error {
+						gotReq = req
+						gotStream = stream
+						return tc.pluginErr
+					},
+				}},
+			}
+			stream := &mockStreamVideoServer{ctx: t.Context()}
+			if err := service.StreamVideo(tc.req, stream); status.Code(err) != tc.wantCode {
+				t.Errorf("service.StreamVideo(%v) = %v, want %v (err = %v)", tc.req, status.Code(err), tc.wantCode, err)
+			}
+			if (gotReq == tc.req) != tc.wantDelegate {
+				t.Errorf("service.StreamVideo(%v) delegated = %v (gotReq = %v), want %v", tc.req, gotReq == tc.req, gotReq, tc.wantDelegate)
+			}
+			if tc.wantDelegate && gotStream != stream {
+				t.Errorf("service.StreamVideo(%v) forwarded stream = %v, want %v", tc.req, gotStream, stream)
+			}
+		})
+	}
+}
+
+func TestStreamVideoConcurrentGetCameras(t *testing.T) {
+	service := &cameraServiceServer{
+		cameraMap: make(map[string]CameraPlugin),
+		plugins: []CameraPlugin{&mockCameraPlugin{
+			getCameras: replyWithCameras("camera1"),
+		}},
+	}
+
+	const workers = 4
+	const iterations = 50
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for range iterations {
+				if _, err := service.GetCameras(t.Context(), &passport.GetCamerasRequest{}); err != nil {
+					t.Errorf("service.GetCameras() unexpected error: %v", err)
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			req := &passport.StreamVideoRequest{DeviceId: "camera1"}
+			stream := &mockStreamVideoServer{ctx: t.Context()}
+			for range iterations {
+				if err := service.StreamVideo(req, stream); err != nil {
+					t.Errorf("service.StreamVideo(%v) unexpected error: %v", req, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

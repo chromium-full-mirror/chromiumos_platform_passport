@@ -8,6 +8,7 @@ package generic
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -18,8 +19,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/blackjack/webcam"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.chromium.org/chromiumos/config/go/test/lab/api/passport"
 	"go.chromiumos.org/chromiumos/platform/passport/server"
@@ -459,6 +464,10 @@ func (s *cameraPlugin) CaptureVideo(req *passport.CaptureVideoRequest, stream pa
 	return nil
 }
 
+func isBusyError(err error) bool {
+	return err != nil && (errors.Is(err, syscall.EBUSY) || strings.Contains(err.Error(), syscall.EBUSY.Error()))
+}
+
 func openCamera(ctx context.Context, devPort string, exposureMicroseconds, width, height, whiteBalanceTemperature int32) (*webcam.Webcam, error) {
 	const settlingTime = 10
 	slog.Info("Opening camera", "port", devPort, "requested_exposure_us", exposureMicroseconds, "width", width, "height", height, "white_balance_temp", whiteBalanceTemperature)
@@ -483,12 +492,13 @@ func openCamera(ctx context.Context, devPort string, exposureMicroseconds, width
 	if err := cam.SetBufferCount(4); err != nil {
 		return nil, fmt.Errorf("failed to set buffer count for %q: %w", devPort, err)
 	}
-	for i := 0; true; i++ {
+	for i := 0; ; i++ {
 		err = cam.StartStreaming()
-		if err != nil && i > 5 {
-			return nil, fmt.Errorf("failed to start camera streaming: %w", err)
-		} else if err == nil {
+		if err == nil {
 			break
+		}
+		if i > 5 || ctx.Err() != nil || isBusyError(err) {
+			return nil, fmt.Errorf("failed to start camera streaming: %w", err)
 		}
 		slog.Warn("Error starting streaming retrying:", "port", devPort, "error", err)
 	}
@@ -563,6 +573,70 @@ func captureFrame(ctx context.Context, devPort string, exposureMicroseconds, wid
 	}
 	logAllControls(cam, devPort, "after_frame")
 	return frame, nil
+}
+
+// StreamVideo streams live JPEG frames from a single camera.
+func (s *cameraPlugin) StreamVideo(req *passport.StreamVideoRequest, stream passport.CameraService_StreamVideoServer) error {
+	devPath, err := resolveDevicePath(req.GetDeviceId())
+	if err != nil {
+		return fmt.Errorf("failed to resolve device path for %q: %w", req.GetDeviceId(), err)
+	}
+
+	w, h := req.GetWidth(), req.GetHeight()
+	if w <= 0 || h <= 0 {
+		w, h = defaultVideoWidth, defaultVideoHeight
+	}
+
+	maxDuration := req.GetMaxDuration().AsDuration()
+	if maxDuration <= 0 {
+		maxDuration = server.MaxStreamDuration
+	}
+	ctx, cancel := context.WithTimeout(stream.Context(), maxDuration)
+	defer cancel()
+
+	slog.Info("Starting video stream", "device_id", req.GetDeviceId(), "port", devPath, "width", w, "height", h, "max_duration", maxDuration)
+	defer slog.Info("Video stream ended", "device_id", req.GetDeviceId())
+
+	cam, err := openCamera(ctx, devPath, req.GetExposureMicroseconds(), w, h, req.GetWhiteBalanceTemperature())
+	if err != nil {
+		if ctxErr := stream.Context().Err(); ctxErr != nil {
+			return status.FromContextError(ctxErr).Err()
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		if isBusyError(err) {
+			return status.Errorf(codes.FailedPrecondition, "camera %q is busy: %v", req.GetDeviceId(), err)
+		}
+		return err
+	}
+	defer cam.Close()
+
+	// Frame capture is paced synchronously by stream.Send: V4L2 buffers up to 4 frames and drops newer frames on stalls.
+	// CaptureTime is stamped at send time, and maxDuration does not interrupt a blocked stream.Send.
+	for ctx.Err() == nil {
+		jpg, err := readFrame(ctx, cam)
+		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			return fmt.Errorf("failed to read frame for %q: %w", req.GetDeviceId(), err)
+		}
+		if err := stream.Send(&passport.StreamVideoResponse{
+			Frame:       jpg,
+			CaptureTime: timestamppb.Now(),
+		}); err != nil {
+			if ctxErr := stream.Context().Err(); ctxErr != nil {
+				return status.FromContextError(ctxErr).Err()
+			}
+			return fmt.Errorf("failed to send frame for %q: %w", req.GetDeviceId(), err)
+		}
+	}
+
+	if err := stream.Context().Err(); err != nil {
+		return status.FromContextError(err).Err()
+	}
+	return nil
 }
 
 func setManualExposure(cam *webcam.Webcam, exposureMicroseconds int32) error {
