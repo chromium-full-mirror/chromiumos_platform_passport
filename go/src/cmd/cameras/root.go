@@ -19,6 +19,7 @@ func RootCmd() *cobra.Command {
 		Capture(),
 		Detect(),
 		Record(),
+		Stream(),
 	)
 	return cmd
 }
