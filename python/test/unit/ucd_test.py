@@ -3022,6 +3022,33 @@ class TestUcd500Server(unittest.TestCase):
         self.server.SetLinkVideoTester(req, self.context)
         self.mock_port_rx.hdcp.config.set.assert_not_called()
 
+    def test_rsetattr(self) -> None:
+        """Verifies rsetattr on plain, top-level, routine, mock, and missing."""
+        called: list[int] = []
+
+        def set_bpc(val: int) -> None:
+            called.append(val)
+
+        obj = types.SimpleNamespace(
+            top=0,
+            nested=types.SimpleNamespace(val=1, set_bpc=set_bpc),
+        )
+        ucd_server.rsetattr(obj, "top", 42)
+        self.assertEqual(obj.top, 42)
+
+        ucd_server.rsetattr(obj, "nested.val", 99)
+        self.assertEqual(obj.nested.val, 99)
+
+        ucd_server.rsetattr(obj, "nested.set_bpc", 12)
+        self.assertEqual(called, [12])
+
+        mock_obj = mock.MagicMock()
+        ucd_server.rsetattr(mock_obj, "general.timeout", 5000)
+        self.assertEqual(mock_obj.general.timeout, 5000)
+
+        with self.assertRaises(AttributeError):
+            ucd_server.rsetattr(obj, "nested.missing_attr", 1)
+
     def test_run_compliance_test_dp21_intel_and_dp14_params(
         self,
     ) -> None:
@@ -3029,30 +3056,63 @@ class TestUcd500Server(unittest.TestCase):
         self._open_and_set_role()
         self.mock_role.dut_tests = mock.MagicMock()
 
+        def make_video_modes() -> types.SimpleNamespace:
+            modes = types.SimpleNamespace(rgb_bpc=16)
+
+            def select_all_rgb_colorimetry(bpc: int) -> None:
+                modes.rgb_bpc = bpc
+
+            modes.select_all_rgb_colorimetry = select_all_rgb_colorimetry
+            return modes
+
         def make_dp_params(param_class: Any) -> types.SimpleNamespace:
             flags = types.SimpleNamespace(
+                voltage_swing_supported=False,
+                pre_emphasis_supported=False,
+                fixed_timing_dut_supported=True,
+                spread_spectrum_supported=True,
+                change_vf_without_lt_supported=False,
+                e_ddc_protocol_supported=False,
+                dut_is_type_c_device=False,
+                fec_supported=False,
+                fec_disable_sequence_supported=True,
+                audio_without_video_supported=False,
                 dsc_supported=False,
                 dsc_block_prediction_supported=True,
-                dut_is_type_c_device=False,
+            )
+            test_automation = types.SimpleNamespace(
+                test_audio_pattern=True,
+                test_video_pattern=True,
+                test_edid_read=True,
+                test_link_training=True,
             )
             if param_class is UniTAP.Dp14SourceDUTTestParam:
                 flags.lane_count_reduction_without_lt_supported = True
-            return types.SimpleNamespace(
+                test_automation.event_indication = None
+            params = types.SimpleNamespace(
                 general=types.SimpleNamespace(
+                    timeout=0,
+                    hpd_pulse_duration=0,
                     dut_link_rates=types.SimpleNamespace(
                         support_10Gbps=True,
                         support_13_5Gbps=True,
                         support_20Gbps=True,
                     ),
-                    test_automation=types.SimpleNamespace(
-                        test_edid_read=True,
+                    test_automation=test_automation,
+                    dut_caps=types.SimpleNamespace(
+                        max_lanes=0,
+                        max_link_rate=0.0,
+                        dut_caps_flags=flags,
                     ),
-                    dut_caps=types.SimpleNamespace(dut_caps_flags=flags),
                 ),
                 adaptive_sync=types.SimpleNamespace(
                     as_caps=types.SimpleNamespace(support_adaptive_sync=True)
                 ),
             )
+            if param_class is UniTAP.Dp21SourceDUTTestParam:
+                params.video_modes = make_video_modes()
+                params.dsc_video_modes = make_video_modes()
+            return params
 
         self.mock_role.dut_tests.get_default_parameters.side_effect = (
             make_dp_params
@@ -3112,6 +3172,8 @@ class TestUcd500Server(unittest.TestCase):
                 ruby_params.adaptive_sync.as_caps.support_adaptive_sync,
                 group_id,
             )
+            self.assertEqual(ruby_params.video_modes.rgb_bpc, 12, group_id)
+            self.assertEqual(ruby_params.dsc_video_modes.rgb_bpc, 12, group_id)
 
             for board, model in (
                 ("fatcat", "ocelot"),
@@ -3140,6 +3202,8 @@ class TestUcd500Server(unittest.TestCase):
                 self.assertFalse(
                     params.adaptive_sync.as_caps.support_adaptive_sync, ctx
                 )
+                self.assertEqual(params.video_modes.rgb_bpc, 12, ctx)
+                self.assertEqual(params.dsc_video_modes.rgb_bpc, 12, ctx)
 
         dp14_groups = (
             video_pb2.GROUP_DISPLAYPORT_1_4_LINK_LAYER_CTS,

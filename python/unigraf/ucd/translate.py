@@ -85,6 +85,10 @@ INTEL_COMMON_PARAMS_DP_2_1_CTS_DUT_SRC = {
         "general.dut_link_rates.support_10Gbps": False,
         "general.dut_link_rates.support_13_5Gbps": False,
         "general.dut_link_rates.support_20Gbps": False,
+        # Intel xe/i915 caps DP max_bpc at 12; UniTAP DP 2.1 video modes
+        # default to 16 bpc RGB.
+        "video_modes.select_all_rgb_colorimetry": 12,
+        "dsc_video_modes.select_all_rgb_colorimetry": 12,
     },
     # UHBR is opt-in per model (not platform-wide); add UHBR models below.
     "ruby": _INTEL_UHBR_LINK_RATES,

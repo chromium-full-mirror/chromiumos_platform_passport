@@ -16,6 +16,7 @@ import fcntl
 import functools
 import gc
 import glob
+import inspect
 import logging
 import math
 import os
@@ -49,8 +50,20 @@ _ENCODE_LOCK = threading.Lock()
 
 
 def rsetattr(obj, attr, val):
+    """Sets a dotted attribute on obj, or invokes it if it is a routine.
+
+    UniTAP exposes bulk parameter setters as methods (e.g.
+    select_all_rgb_colorimetry) alongside plain properties. Uses
+    inspect.isroutine rather than callable so MagicMock test doubles
+    still take the setattr path, and requires the target attribute to
+    exist so typos or removed UniTAP fields fail loudly.
+    """
     pre, _, post = attr.rpartition(".")
-    return setattr(rgetattr(obj, pre) if pre else obj, post, val)
+    target = rgetattr(obj, pre) if pre else obj
+    existing = getattr(target, post)
+    if inspect.isroutine(existing):
+        return existing(val)
+    return setattr(target, post, val)
 
 
 def rgetattr(obj, attr, *args):
