@@ -3184,6 +3184,136 @@ class TestUcd500Server(unittest.TestCase):
         self.assertFalse(mtk_params.general.test_automation.test_edid_read)
         self.assertFalse(mtk_params.adaptive_sync.as_caps.support_adaptive_sync)
 
+    @mock.patch("ucd.ucd500.time.sleep")
+    @mock.patch("ucd.ucd500.time.monotonic")
+    def test_run_compliance_test_reasserts_hpd_when_low(
+        self,
+        mock_monotonic: mock.MagicMock,
+        mock_sleep: mock.MagicMock,
+    ) -> None:
+        """Verifies RunComplianceTest restores HPD and waits for ILA."""
+        self._open_and_set_role()
+        self.mock_role.dut_tests = mock.MagicMock()
+
+        def fake_make_report(tmp_base: str, tested_by: str) -> None:
+            del tested_by
+            with open(f"{tmp_base}.html", "wb") as f:
+                f.write(b"<html>cts</html>")
+
+        self.mock_role.dut_tests.make_report.side_effect = fake_make_report
+        all_results = self.mock_role.dut_tests.get_all_tests_results
+        all_results.return_value.all_test_results.return_value = []
+
+        link = self.server._port_rx.link
+        link.set_assert_state.reset_mock()
+
+        # Subtest 0 starts with ILA up and drops it; before subtest 1, HPD
+        # is re-asserted and recovery waits for both ILA and active video.
+        events = []
+        self.mock_role.dut_tests.run.side_effect = (
+            lambda _grp, tid, _params: events.append(("run", tid))
+        )
+        link.set_assert_state.side_effect = lambda state: events.append(
+            ("hpd", state)
+        )
+        type(link.status).ila = mock.PropertyMock(
+            side_effect=[True, False, False, True, True]
+        )
+        link.status.stream.return_value = types.SimpleNamespace(
+            video_mode=types.SimpleNamespace(
+                timing=types.SimpleNamespace(hactive=0)
+            )
+        )
+        stream_modes = [
+            types.SimpleNamespace(
+                video_mode=types.SimpleNamespace(
+                    timing=types.SimpleNamespace(hactive=0)
+                )
+            ),
+            types.SimpleNamespace(
+                video_mode=types.SimpleNamespace(
+                    timing=types.SimpleNamespace(hactive=3840)
+                )
+            ),
+        ]
+        link.status.stream.side_effect = lambda _idx: stream_modes.pop(0)
+        mock_monotonic.side_effect = [10.0, 10.0, 10.1]
+
+        req = video_pb2.RunComplianceTestRequest(
+            id=FAKE_SERIAL,
+            platform="bluey",
+            model="quartz",
+            tests=[
+                video_pb2.ComplianceTestVideoTester(
+                    group_id=video_pb2.GROUP_DISPLAYPORT_1_4_LINK_LAYER_CTS,
+                    test_id=2,
+                ),
+                video_pb2.ComplianceTestVideoTester(
+                    group_id=video_pb2.GROUP_DISPLAYPORT_1_4_LINK_LAYER_CTS,
+                    test_id=3,
+                ),
+            ],
+        )
+        self.server.RunComplianceTest(req, self.context)
+
+        self.assertEqual(events, [("run", 2), ("hpd", True), ("run", 3)])
+        self.assertEqual(mock_sleep.call_count, 2)
+
+        # Single-subtest RPC (idx == 0) also recovers if link was left down.
+        events.clear()
+        mock_sleep.reset_mock()
+        type(link.status).ila = mock.PropertyMock(side_effect=[False, True])
+        link.status.stream.side_effect = None
+        link.status.stream.return_value = types.SimpleNamespace(
+            video_mode=types.SimpleNamespace(
+                timing=types.SimpleNamespace(hactive=3840)
+            )
+        )
+        mock_monotonic.side_effect = [15.0]
+        single_req = video_pb2.RunComplianceTestRequest(
+            id=FAKE_SERIAL,
+            platform="bluey",
+            model="quartz",
+            tests=[req.tests[1]],
+        )
+        self.server.RunComplianceTest(single_req, self.context)
+        self.assertEqual(events, [("hpd", True), ("run", 3)])
+        mock_sleep.assert_not_called()
+
+        # When ILA stays up, skip re-assert and sleep.
+        link.set_assert_state.reset_mock()
+        mock_sleep.reset_mock()
+        type(link.status).ila = mock.PropertyMock(return_value=True)
+        self.server.RunComplianceTest(req, self.context)
+        link.set_assert_state.assert_not_called()
+        mock_sleep.assert_not_called()
+
+        # If link never recovers before the 5.0s deadline, proceed anyway.
+        link.set_assert_state.reset_mock()
+        mock_sleep.reset_mock()
+        self.mock_role.dut_tests.run.reset_mock()
+        type(link.status).ila = mock.PropertyMock(return_value=False)
+        mock_monotonic.side_effect = [20.0, 22.0, 25.0]
+        self.server.RunComplianceTest(single_req, self.context)
+        link.set_assert_state.assert_called_once_with(True)
+        mock_sleep.assert_called_once_with(
+            self.server._COMPLIANCE_HPD_POLL_INTERVAL_SEC
+        )
+        self.assertEqual(self.mock_role.dut_tests.run.call_count, 1)
+
+        # Ucd422Server (HDMI hdrx port shape) uses the base no-op hook.
+        hdmi_server = ucd422.Ucd422Server()
+        hdmi_server._serial = FAKE_SERIAL
+        hdmi_server._dev = mock.MagicMock()
+        hdmi_server._role = mock.MagicMock()
+        hdmi_server._role.dut_tests = self.mock_role.dut_tests
+        hdmi_server._port_rx = types.SimpleNamespace(
+            link=types.SimpleNamespace(status=types.SimpleNamespace())
+        )
+        self.mock_role.dut_tests.run.reset_mock()
+        hdmi_server.RunComplianceTest(req, self.context)
+        self.assertEqual(self.mock_role.dut_tests.run.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

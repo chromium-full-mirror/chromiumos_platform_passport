@@ -1240,6 +1240,9 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
 
         return video_pb2.CloseVideoTesterResponse(success=True)
 
+    def _ensure_dp_hpd_high(self) -> None:
+        """Hook for subclasses to restore HPD before a compliance subtest."""
+
     @synchronized
     def RunComplianceTest(self, request, _):
         """Runs compliance test(s) for a given group and returns all results."""
@@ -1252,6 +1255,7 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
 
         self._role.dut_tests.clear_results()
         for test in request.tests:
+            self._ensure_dp_hpd_high()
             test_group = translate.TEST_GROUPS[test.group_id]
 
             test_params = self._role.dut_tests.get_default_parameters(

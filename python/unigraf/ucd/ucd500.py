@@ -35,6 +35,8 @@ class Ucd500Server(server.UcdServer):
     # 16 GiB capture DDR. A wedged capturer reports 1048576 KiB while the DP RX
     # still sees live video, and every screenshot returns an empty buffer.
     _MIN_CAPTURE_MEMORY_KIB = 16 * 1024 * 1024
+    _COMPLIANCE_HPD_LINK_TIMEOUT_SEC = 5.0
+    _COMPLIANCE_HPD_POLL_INTERVAL_SEC = 0.1
 
     @log_functionality.logger
     def __init__(self):
@@ -285,6 +287,58 @@ class Ucd500Server(server.UcdServer):
             self._port_rx.link.hpd_pulse()
 
         return video_pb2.HpdPulseVideoTesterResponse()
+
+    def _ensure_dp_hpd_high(self) -> None:
+        """Re-asserts DP RX HPD and waits for active video if the link is down.
+
+        UCD-500 firmware (N.3.9.40.0) pulls HPD low after each DP CTS subtest
+        (while TSI_DPRX_HPD_STATUS_R still reads True, so check status.ila),
+        and IRQ_HPD subtests such as 4.2.1.4 fire a short pulse without first
+        asserting HPD high, turning it into a long HPD reconnect
+        (b/592168321, b/592190047).
+        """
+        link = getattr(self._port_rx, "link", None)
+        status = getattr(link, "status", None)
+        if (
+            link is None
+            or status is None
+            or not hasattr(link, "set_assert_state")
+        ):
+            return
+        ila = getattr(status, "ila", None)
+        if ila is None or ila:
+            return
+        logging.info(
+            "DP RX link is down before compliance subtest; "
+            "re-asserting HPD and waiting for active link."
+        )
+        link.set_assert_state(True)
+        deadline = time.monotonic() + self._COMPLIANCE_HPD_LINK_TIMEOUT_SEC
+        while True:
+            if getattr(status, "ila", False) and self._has_active_video(status):
+                return
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(self._COMPLIANCE_HPD_POLL_INTERVAL_SEC)
+        logging.warning(
+            "DP RX link did not become active within %.1fs after HPD "
+            "re-assert.",
+            self._COMPLIANCE_HPD_LINK_TIMEOUT_SEC,
+        )
+
+    @staticmethod
+    def _has_active_video(status) -> bool:
+        """Returns True once stream 0 reports active video (or if N/A)."""
+        stream_fn = getattr(status, "stream", None)
+        if not callable(stream_fn):
+            return True
+        try:
+            video_mode = getattr(stream_fn(0), "video_mode", None)
+            timing = getattr(video_mode, "timing", None)
+            hactive = getattr(timing, "hactive", None)
+            return hactive is None or hactive > 0
+        except Exception:  # pylint: disable=broad-except
+            return False
 
     @log_functionality.logger
     def _get_number_of_video_streams(self):
