@@ -1970,6 +1970,72 @@ class TestUcd500Server(unittest.TestCase):
             hdmi_server._TSI_W_CAP_COMMAND, hdmi_server._TSI_CAP_CMD_STOP
         )
 
+    def test_ucd422_read_stream_status_retries_transient_zero_timing(
+        self,
+    ) -> None:
+        """Verifies 0x0 StatusRx.stream() retries only if re-latched."""
+        hdmi_server = ucd422.Ucd422Server()
+        hdmi_server.OpenVideoTester(
+            video_pb2.OpenVideoTesterRequest(id=FAKE_SERIAL), self.context
+        )
+        hdmi_server._port_rx = mock.MagicMock()
+        port_io = mock.MagicMock()
+        latched = (13, [4400, 2250, 3840, 2160] + [0] * 9, 3)
+        unlatched = (13, [0] * 13, 3)
+
+        zero_stream = mock.MagicMock()
+        zero_stream.video_mode.timing.hactive = 0
+        zero_stream.video_mode.timing.vactive = 0
+        zero_stream.crc = [673, 23043, 47350]
+        good_stream = mock.MagicMock()
+        good_stream.video_mode.timing.hactive = 3840
+        good_stream.video_mode.timing.vactive = 2160
+
+        # Case 1: 0x0 returned during stream(), but RX already re-latched ->
+        # retries once and returns valid stream, stopping capture each time.
+        port_io.get.side_effect = [latched, latched]
+        hdmi_server._port_rx.link.status.stream.side_effect = [
+            zero_stream,
+            good_stream,
+        ]
+        with mock.patch.object(
+            hdmi_server, "_get_rx_port_io", return_value=port_io
+        ):
+            self.assertIs(hdmi_server._read_stream_status(0), good_stream)
+        self.assertEqual(hdmi_server._port_rx.link.status.stream.call_count, 2)
+        self.assertEqual(port_io.set.call_count, 2)
+
+        # Case 2: 0x0 returned and RX is genuinely unlatched -> no retry.
+        port_io.reset_mock()
+        hdmi_server._port_rx.link.status.stream.reset_mock()
+        port_io.get.side_effect = [latched, unlatched]
+        hdmi_server._port_rx.link.status.stream.side_effect = [zero_stream]
+        with mock.patch.object(
+            hdmi_server, "_get_rx_port_io", return_value=port_io
+        ):
+            self.assertIs(hdmi_server._read_stream_status(0), zero_stream)
+        hdmi_server._port_rx.link.status.stream.assert_called_once_with(0)
+        port_io.set.assert_called_once_with(
+            hdmi_server._TSI_W_CAP_COMMAND, hdmi_server._TSI_CAP_CMD_STOP
+        )
+
+        # Case 3: Repeated 0x0 glitches stop after the retry budget.
+        port_io.reset_mock()
+        hdmi_server._port_rx.link.status.stream.reset_mock()
+        max_calls = hdmi_server._HDMI_STREAM_ZERO_TIMING_RETRIES + 1
+        port_io.get.side_effect = [latched] * max_calls
+        hdmi_server._port_rx.link.status.stream.side_effect = [
+            zero_stream
+        ] * max_calls
+        with mock.patch.object(
+            hdmi_server, "_get_rx_port_io", return_value=port_io
+        ):
+            self.assertIs(hdmi_server._read_stream_status(0), zero_stream)
+        self.assertEqual(
+            hdmi_server._port_rx.link.status.stream.call_count, max_calls
+        )
+        self.assertEqual(port_io.set.call_count, max_calls)
+
     def test_run_compliance_test_unknown_group_raises_clean_error(
         self,
     ) -> None:

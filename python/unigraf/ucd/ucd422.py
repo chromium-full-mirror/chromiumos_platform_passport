@@ -70,6 +70,7 @@ class Ucd422Server(server.UcdServer):
     _TSI_HDRX_VIDEO_MODE_R = 0x817
     _HDMI_VIDEO_MODE_DWORD_COUNT = 13
     _HDMI_TIMING_RELATCH_WAIT_SEC = 0.25
+    _HDMI_STREAM_ZERO_TIMING_RETRIES = 2
     _HDMI_MODE_CHANGE_SETTLE_SEC = 2.5
     # Workaround for b/586509400, see _log_and_recover_unlatched_rx().
     _RX_RELATCH_AFTER_SEC = 5.0
@@ -319,6 +320,26 @@ class Ucd422Server(server.UcdServer):
         except Exception as e:  # pylint: disable=broad-except
             logging.warning("UCD-422 HPD re-pulse failed: %s", e)
 
+    def _has_zero_stream_timing(self, stream) -> bool:
+        """Returns True if the stream reports non-positive active timing."""
+        timing = getattr(getattr(stream, "video_mode", None), "timing", None)
+        return self._is_non_positive_number(
+            getattr(timing, "hactive", None), 1
+        ) or self._is_non_positive_number(getattr(timing, "vactive", None), 1)
+
+    def _read_stream_status_once(self, stream_id: int, port_io):
+        """Calls StatusRx.stream(), then stops the live capture it starts."""
+        try:
+            return super()._read_stream_status(stream_id)
+        finally:
+            try:
+                if port_io is not None:
+                    port_io.set(self._TSI_W_CAP_COMMAND, self._TSI_CAP_CMD_STOP)
+            except Exception as e:  # pylint: disable=broad-except
+                logging.warning(
+                    "Failed to stop live capture after stream status: %s", e
+                )
+
     def _read_stream_status(self, stream_id: int):
         # StatusRx.__check_video() checks `result > 0` on TSI_HDRX_VIDEO_MODE_R,
         # which libTSI sets to 13 even when h_active/v_active are 0. Calling
@@ -330,18 +351,28 @@ class Ucd422Server(server.UcdServer):
             if not self._has_latched_hdmi_timing(port_io):
                 self._log_and_recover_unlatched_rx()
                 raise ValueError("Video is not available.")
-        # When timing is latched, StatusRx.stream() still leaves live capture
-        # active in C++; stop it via the raw TSI capture-stop command.
-        try:
-            return super()._read_stream_status(stream_id)
-        finally:
-            try:
-                if port_io is not None:
-                    port_io.set(self._TSI_W_CAP_COMMAND, self._TSI_CAP_CMD_STOP)
-            except Exception as e:  # pylint: disable=broad-except
-                logging.warning(
-                    "Failed to stop live capture after stream status: %s", e
-                )
+        # Workaround for b/586509400 / b/592299690: on 4K60,
+        # TSI_HDRX_VIDEO_MODE_R can briefly drop to 0x0 during
+        # StatusRx.stream()'s 1 s sleep while TMDS stays locked with zero
+        # errors, then re-latch during the CRC read. Re-read only when timing
+        # is already latched again so real signal drops still surface.
+        for attempt in range(1, self._HDMI_STREAM_ZERO_TIMING_RETRIES + 1):
+            stream = self._read_stream_status_once(stream_id, port_io)
+            if (
+                port_io is None
+                or not self._has_zero_stream_timing(stream)
+                or not self._has_latched_hdmi_timing(port_io)
+            ):
+                return stream
+            logging.warning(
+                "UCD-422 StatusRx.stream(%d) returned 0x0 timing while RX"
+                " timing is latched again (crc=%s); retrying (%d/%d)",
+                stream_id,
+                getattr(stream, "crc", None),
+                attempt,
+                self._HDMI_STREAM_ZERO_TIMING_RETRIES,
+            )
+        return self._read_stream_status_once(stream_id, port_io)
 
     def _start_live_capture(self, capturer, *, stream_number: int) -> None:
         # UniTAP 3.12 dropped stream_number from the HDMI capturer's start();
