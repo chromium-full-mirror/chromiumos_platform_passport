@@ -73,7 +73,8 @@ class Ucd422Server(server.UcdServer):
     _HDMI_MODE_CHANGE_SETTLE_SEC = 2.5
     # Workaround for b/586509400, see _log_and_recover_unlatched_rx().
     _RX_RELATCH_AFTER_SEC = 5.0
-    _RX_RELATCH_HPD_LOW_SEC = 1.0
+    # 1 s low left the RX stuck (b/592301384); match HpdPulseVideoTester's 3 s.
+    _RX_RELATCH_HPD_LOW_SEC = 3.0
 
     @log_functionality.logger
     def __init__(self):
