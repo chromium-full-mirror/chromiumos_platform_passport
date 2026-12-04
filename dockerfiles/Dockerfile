@@ -133,6 +133,11 @@ RUN apt-get update \
   && update-ca-certificates \
   && mkdir -p /opt/unigraf/
 
+# libTSI.so statically links udev libusb, which misses hotplug in Docker;
+# testervideoctl preloads this netlink build with RTLD_GLOBAL.
+COPY --from=usb_build /libusb/libusb/.libs/libusb-1.0.so.0 \
+  /opt/unigraf/libusb-1.0.so.0
+
 COPY --from=unigrafctl_build /usr/local/bin/unigraf/dist/testervideoctl \
   /bin/testervideoctl
 

@@ -47,6 +47,18 @@ _DEFAULT_LOCK_TIMEOUT_SEC = 90.0
 # Frame encoding runs outside the UCD lock; keep UniTAP's native image libs
 # single-threaded as they were when everything ran under the UCD lock.
 _ENCODE_LOCK = threading.Lock()
+# Netlink libusb built in the container to override libTSI's static udev copy.
+_NETLINK_LIBUSB_PATH = "/opt/unigraf/libusb-1.0.so.0"
+
+
+def _preload_netlink_libusb() -> None:
+    """Loads netlink libusb globally so libTSI uses it over static udev."""
+    if not os.path.exists(_NETLINK_LIBUSB_PATH):
+        return
+    try:
+        ctypes.CDLL(_NETLINK_LIBUSB_PATH, mode=ctypes.RTLD_GLOBAL)
+    except OSError as e:
+        logging.warning("Failed to preload %s: %s", _NETLINK_LIBUSB_PATH, e)
 
 
 def rsetattr(obj, attr, val):
@@ -213,6 +225,7 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
     _USB_REENUMERATION_SETTLE_SEC = 2.0
     _POWER_CYCLE_POLL_INTERVAL_SEC = 2.0
     _POWER_CYCLE_MAX_POLL_ATTEMPTS = 10
+    _OPEN_BOOT_POLL_MAX_ATTEMPTS = 21
     _UNIGRAF_USB_VENDOR_IDS = ("16a6", "1992")
     _PDC_RESET_POLL_INTERVAL_SEC = 0.5
     _PDC_RESET_MAX_POLL_ATTEMPTS = 6
@@ -241,6 +254,7 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
         tsi_logger.propagate = True
         tsi_logger.setLevel(logging.ERROR)
 
+        _preload_netlink_libusb()
         self._tsilib = UniTAP.TsiLib()
         atexit.register(self.__del__)
 
@@ -911,7 +925,7 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
                 continue
         return serials
 
-    def _hard_reset_and_reopen(self, serial: str) -> None:
+    def _hard_reset_and_reopen(self, serial: str, context=None) -> None:
         """Executes in-band NIOS reset, bounces USB, and polls until reopen."""
         if self._dev is not None:
             try:
@@ -931,13 +945,14 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
                 )
         self._close_device()
         self._force_usb_reenumeration(serial)
-        self._reopen_after_reset(serial)
+        self._poll_open_device(serial, context=context)
 
-    def _reopen_after_reset(
+    def _poll_open_device(
         self,
         serial_number: str,
         max_attempts: int | None = None,
         poll_interval_sec: float | None = None,
+        context=None,
     ) -> None:
         """Polls libTSI rescan + open until the UCD is ready with roles."""
         if max_attempts is None:
@@ -947,42 +962,41 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
 
         last_err = None
         for attempt in range(max_attempts):
-            if poll_interval_sec > 0:
+            if attempt > 0 and poll_interval_sec > 0:
                 time.sleep(poll_interval_sec)
+            if context is not None and not context.is_active():
+                raise RuntimeError(
+                    f"Client canceled polling UCD {serial_number}"
+                )
             try:
                 self._open_device(serial_number)
                 if not self._has_populated_role_list():
-                    self._close_device()
                     raise RuntimeError(
                         f"UCD {serial_number} opened with empty role list"
                         " while booting"
                     )
-                logging.info(
-                    "Successfully reconnected to UCD %s on poll attempt %d/%d",
-                    serial_number,
-                    attempt + 1,
-                    max_attempts,
-                )
+                if attempt > 0:
+                    logging.info(
+                        "Opened UCD %s on poll attempt %d/%d",
+                        serial_number,
+                        attempt + 1,
+                        max_attempts,
+                    )
                 return
             except Exception as e:  # pylint: disable=broad-except
                 last_err = e
                 self._close_device()
                 logging.warning(
-                    "Reconnection poll %d/%d for UCD %s not ready (%s)...",
+                    "Open poll %d/%d for UCD %s not ready (%s)...",
                     attempt + 1,
                     max_attempts,
                     serial_number,
                     e,
                 )
 
-        logging.error(
-            "Failed all %d poll attempts to resurrect UCD %s: %s",
-            max_attempts,
-            serial_number,
-            last_err,
-        )
         raise RuntimeError(
-            f"UCD {serial_number} failed to return after USB bounce"
+            f"UCD {serial_number} not ready after {max_attempts} attempts:"
+            f" {last_err}"
         ) from last_err
 
     def _select_role(self, role_to_set):
@@ -1210,19 +1224,20 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
 
         try:
             try:
-                self._open_device(request.id)
-                if not self._has_populated_role_list():
-                    raise RuntimeError(
-                        f"UCD {request.id} opened with empty role list"
-                    )
+                self._poll_open_device(
+                    request.id,
+                    max_attempts=self._OPEN_BOOT_POLL_MAX_ATTEMPTS,
+                    context=context,
+                )
             except Exception as first_err:  # pylint: disable=broad-except
+                if not context.is_active():
+                    raise
                 logging.warning(
-                    "Initial OpenVideoTester('%s') failed or returned empty"
-                    " role list (%s); running hard reset and reopen.",
+                    "OpenVideoTester('%s') failed (%s); running hard reset.",
                     request.id,
                     first_err,
                 )
-                self._hard_reset_and_reopen(request.id)
+                self._hard_reset_and_reopen(request.id, context=context)
         except Exception as e:
             context.set_code(grpc.StatusCode.INTERNAL)
             raise RuntimeError(f"Failed to open device: {e}") from e

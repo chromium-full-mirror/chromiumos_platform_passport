@@ -2084,11 +2084,10 @@ class TestUcd500Server(unittest.TestCase):
         self.assertIn("Test group is unknown 999999", str(ctx.exception))
 
     @mock.patch("ucd.server.time.sleep")
-    def test_reopen_after_reset_exhausts_polls_and_raises(
+    def test_poll_open_device_exhausts_polls_and_raises(
         self, mock_sleep: mock.MagicMock
     ) -> None:
-        """Verifies _reopen_after_reset raises after exhausting all polls."""
-        del mock_sleep
+        """Verifies _poll_open_device raises after exhausting all polls."""
         booting_dev = mock.MagicMock()
         booting_dev._TSIDevice__role_list = []
         self.mock_tsilib.open.side_effect = [
@@ -2097,13 +2096,14 @@ class TestUcd500Server(unittest.TestCase):
         ] * 5
 
         with self.assertRaises(RuntimeError) as ctx:
-            self.server._reopen_after_reset(FAKE_SERIAL)
+            self.server._poll_open_device(FAKE_SERIAL)
 
         self.assertIn(
-            f"UCD {FAKE_SERIAL} failed to return after USB bounce",
+            f"UCD {FAKE_SERIAL} not ready after 10 attempts",
             str(ctx.exception),
         )
         self.assertEqual(self.mock_tsilib.open.call_count, 10)
+        self.assertEqual(mock_sleep.call_count, 9)
         self.assertIsNone(self.server._dev)
 
     @mock.patch("ucd.server.time.sleep")
@@ -2731,16 +2731,16 @@ class TestUcd500Server(unittest.TestCase):
     def test_open_video_tester_self_heals_via_hard_reset(
         self, mock_sleep: mock.MagicMock
     ) -> None:
-        """Verifies OpenVideoTester runs _hard_reset_and_reopen on failure."""
+        """Verifies OpenVideoTester escalates to hard reset after boot poll."""
         del mock_sleep
         ready_dev = self.mock_dev
         ready_dev._TSIDevice__role_list = [UniTAP.dev.UCD500.USBCSourceUSBCSink]
+        boot_polls = self.server._OPEN_BOOT_POLL_MAX_ATTEMPTS
 
-        # 1. Initial _open_device raises RuntimeError -> recovers via hard reset
+        # 1. Wedged UCD (open raises throughout boot poll) -> hard reset
         self.mock_tsilib.open.side_effect = [
-            RuntimeError("Initial open failed"),
-            ready_dev,
-        ]
+            RuntimeError("Initial open failed")
+        ] * boot_polls + [ready_dev]
         with mock.patch.object(
             self.server, "_force_usb_reenumeration", return_value=True
         ) as mock_bounce:
@@ -2751,15 +2751,14 @@ class TestUcd500Server(unittest.TestCase):
         self.assertEqual(self.server._serial, FAKE_SERIAL)
         mock_bounce.assert_called_once_with(FAKE_SERIAL)
 
-        # 2. Initial _open_device returns empty role list -> recovers via reset
+        # 2. Wedged UCD (empty role list throughout boot poll) -> hard reset
         self.server.CloseVideoTester(
             video_pb2.CloseVideoTesterRequest(id=FAKE_SERIAL), self.context
         )
         booting_dev = mock.MagicMock()
         booting_dev._TSIDevice__role_list = []
-        self.mock_tsilib.open.side_effect = [
-            booting_dev,
-            ready_dev,
+        self.mock_tsilib.open.side_effect = [booting_dev] * boot_polls + [
+            ready_dev
         ]
         with mock.patch.object(
             self.server, "_force_usb_reenumeration", return_value=True
@@ -2786,6 +2785,56 @@ class TestUcd500Server(unittest.TestCase):
             )
         self.assertIsNone(self.server._serial)
         self.assertIsNone(self.server._last_requested_role)
+
+    @mock.patch("ucd.server.time.sleep")
+    def test_open_video_tester_boot_poll_avoids_usb_bounce(
+        self, mock_sleep: mock.MagicMock
+    ) -> None:
+        """Verifies booting UCDs recover via poll without USBDEVFS_RESET."""
+        booting_dev = mock.MagicMock()
+        booting_dev._TSIDevice__role_list = []
+        ready_dev = self.mock_dev
+        ready_dev._TSIDevice__role_list = [UniTAP.dev.UCD500.USBCSourceUSBCSink]
+        self.mock_tsilib.open.side_effect = [
+            RuntimeError("No devices found"),
+            booting_dev,
+            ready_dev,
+        ]
+        with mock.patch.object(
+            self.server, "_force_usb_reenumeration"
+        ) as mock_bounce:
+            reply = self.server.OpenVideoTester(
+                video_pb2.OpenVideoTesterRequest(id=FAKE_SERIAL), self.context
+            )
+        self.assertTrue(reply.success)
+        self.assertEqual(self.server._serial, FAKE_SERIAL)
+        self.assertIs(self.server._dev, ready_dev)
+        self.mock_tsilib.close.assert_called_once_with(booting_dev)
+        self.assertEqual(mock_sleep.call_count, 2)
+        mock_bounce.assert_not_called()
+
+    @mock.patch("ucd.server.time.sleep")
+    def test_open_video_tester_aborts_poll_when_client_inactive(
+        self, mock_sleep: mock.MagicMock
+    ) -> None:
+        """Verifies canceled callers abort boot polling without USB bounce."""
+        self.mock_tsilib.open.side_effect = RuntimeError("No devices found")
+        self.context.is_active.side_effect = itertools.chain(
+            [True], itertools.repeat(False)
+        )
+
+        with (
+            mock.patch.object(
+                self.server, "_force_usb_reenumeration"
+            ) as mock_bounce,
+            self.assertRaisesRegex(RuntimeError, "Client canceled"),
+        ):
+            self.server.OpenVideoTester(
+                video_pb2.OpenVideoTesterRequest(id=FAKE_SERIAL), self.context
+            )
+        mock_sleep.assert_called_once()
+        mock_bounce.assert_not_called()
+        self.assertEqual(self.mock_tsilib.open.call_count, 1)
 
     @mock.patch("ucd.server.time.sleep")
     def test_screenshot_aborts_failed_precondition_when_dut_stream_inactive(
@@ -3474,6 +3523,41 @@ class TestUcd500Server(unittest.TestCase):
         self.mock_role.dut_tests.run.reset_mock()
         hdmi_server.RunComplianceTest(req, self.context)
         self.assertEqual(self.mock_role.dut_tests.run.call_count, 2)
+
+    def test_preload_netlink_libusb_runs_before_tsilib(self) -> None:
+        """Verifies UcdServer preloads netlink libusb globally before TsiLib."""
+        events: list[str] = []
+        with (
+            mock.patch("ucd.server.os.path.exists", return_value=True) as ex,
+            mock.patch(
+                "ucd.server.ctypes.CDLL",
+                side_effect=lambda *_, **__: events.append("cdll"),
+            ) as cdll,
+            mock.patch(
+                "ucd.server.UniTAP.TsiLib",
+                side_effect=lambda: events.append("tsilib"),
+            ) as tsi,
+        ):
+            ucd500.Ucd500Server()
+            ex.assert_called_once_with(ucd_server._NETLINK_LIBUSB_PATH)
+            cdll.assert_called_once_with(
+                ucd_server._NETLINK_LIBUSB_PATH,
+                mode=ucd_server.ctypes.RTLD_GLOBAL,
+            )
+            self.assertEqual(events, ["cdll", "tsilib"])
+
+            ex.return_value = False
+            cdll.reset_mock()
+            ucd422.Ucd422Server()
+            cdll.assert_not_called()
+
+            ex.return_value = True
+            cdll.side_effect = OSError("bad elf")
+            tsi.reset_mock()
+            with self.assertLogs(level="WARNING") as logs:
+                ucd500.Ucd500Server()
+            tsi.assert_called_once()
+            self.assertTrue(any("bad elf" in m for m in logs.output))
 
 
 if __name__ == "__main__":
