@@ -370,6 +370,30 @@ func (s *videoTesterServiceServer) StopEventCapture(
 	return tester.StopEventCapture(ctx, req)
 }
 
+// DrainEventCapture drains buffered events on the requested video tester.
+func (s *videoTesterServiceServer) DrainEventCapture(
+	ctx context.Context,
+	req *passport.DrainEventCaptureRequest,
+) (*passport.DrainEventCaptureResponse, error) {
+	tester, err := s.getTester(ctx, req.Id)
+	if err != nil {
+		return nil, err
+	}
+	return tester.DrainEventCapture(ctx, req)
+}
+
+// CaptureFrameCrcs captures consecutive per-frame hardware CRCs from a stream.
+func (s *videoTesterServiceServer) CaptureFrameCrcs(
+	ctx context.Context,
+	req *passport.CaptureFrameCrcsRequest,
+) (*passport.CaptureFrameCrcsResponse, error) {
+	tester, err := s.getTester(ctx, req.Id)
+	if err != nil {
+		return nil, err
+	}
+	return tester.CaptureFrameCrcs(ctx, req)
+}
+
 // PowerCycle power cycles the requested video tester.
 func (s *videoTesterServiceServer) PowerCycle(
 	ctx context.Context,

@@ -21,6 +21,9 @@ type mockVideoTesterPlugin struct {
 	getTesters      func(context.Context, *passport.GetVideoTestersRequest) (*passport.GetVideoTestersResponse, error)
 	openTester      func(context.Context, *passport.OpenVideoTesterRequest) (*passport.OpenVideoTesterResponse, error)
 	powerCycleCalls int
+	drainCalls      int
+	captureCrcCalls int
+	lastCrcReq      *passport.CaptureFrameCrcsRequest
 }
 
 func (m *mockVideoTesterPlugin) Name() string {
@@ -60,6 +63,30 @@ func (m *mockVideoTesterPlugin) PowerCycle(
 ) (*passport.PowerCycleResponse, error) {
 	m.powerCycleCalls++
 	return &passport.PowerCycleResponse{}, nil
+}
+
+func (m *mockVideoTesterPlugin) DrainEventCapture(
+	ctx context.Context,
+	req *passport.DrainEventCaptureRequest,
+) (*passport.DrainEventCaptureResponse, error) {
+	m.drainCalls++
+	return &passport.DrainEventCaptureResponse{
+		Summary: &passport.EventCaptureSummary{
+			TotalEvents: 1,
+			HpdEvents:   1,
+		},
+	}, nil
+}
+
+func (m *mockVideoTesterPlugin) CaptureFrameCrcs(
+	ctx context.Context,
+	req *passport.CaptureFrameCrcsRequest,
+) (*passport.CaptureFrameCrcsResponse, error) {
+	m.captureCrcCalls++
+	m.lastCrcReq = req
+	return &passport.CaptureFrameCrcsResponse{
+		Crcs: []*passport.FrameCrc{{R: 1, G: 2, B: 3}},
+	}, nil
 }
 
 func replyWithVideoTesters(ids ...string) func(context.Context, *passport.GetVideoTestersRequest) (*passport.GetVideoTestersResponse, error) {
@@ -201,5 +228,48 @@ func TestGetTesterDeadBridgeDoesNotHideErrorOrBlockHealthyPlugin(t *testing.T) {
 	)
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected Unavailable when plugin refresh fails on cold lookup, got %v (code=%v)", err, status.Code(err))
+	}
+}
+
+func TestDrainEventCaptureAndCaptureFrameCrcsForwarding(t *testing.T) {
+	plugin := &mockVideoTesterPlugin{
+		name:       "ucd500",
+		getTesters: replyWithVideoTesters("2441C627"),
+	}
+	service := &videoTesterServiceServer{
+		testerMap: make(map[string]VideoTesterPlugin),
+		plugins:   []VideoTesterPlugin{plugin},
+	}
+
+	drainResp, err := service.DrainEventCapture(
+		context.Background(),
+		&passport.DrainEventCaptureRequest{Id: "2441C627"},
+	)
+	if err != nil {
+		t.Fatalf("DrainEventCapture failed: %v", err)
+	}
+	if plugin.drainCalls != 1 || drainResp.GetSummary().GetHpdEvents() != 1 {
+		t.Fatalf("unexpected DrainEventCapture result: calls=%d summary=%v", plugin.drainCalls, drainResp.GetSummary())
+	}
+
+	crcResp, err := service.CaptureFrameCrcs(
+		context.Background(),
+		&passport.CaptureFrameCrcsRequest{Id: "2441C627", IdStream: 1, FrameCount: 240},
+	)
+	if err != nil {
+		t.Fatalf("CaptureFrameCrcs failed: %v", err)
+	}
+	if plugin.captureCrcCalls != 1 || plugin.lastCrcReq.GetIdStream() != 1 || plugin.lastCrcReq.GetFrameCount() != 240 {
+		t.Fatalf("unexpected CaptureFrameCrcs forwarding: calls=%d req=%v", plugin.captureCrcCalls, plugin.lastCrcReq)
+	}
+	if len(crcResp.GetCrcs()) != 1 || crcResp.GetCrcs()[0].GetG() != 2 {
+		t.Fatalf("unexpected CaptureFrameCrcs response: %v", crcResp.GetCrcs())
+	}
+
+	if _, err := service.DrainEventCapture(context.Background(), &passport.DrainEventCaptureRequest{Id: "UNKNOWN"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound for DrainEventCapture unknown ID, got %v", err)
+	}
+	if _, err := service.CaptureFrameCrcs(context.Background(), &passport.CaptureFrameCrcsRequest{Id: "UNKNOWN", FrameCount: 10}); status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound for CaptureFrameCrcs unknown ID, got %v", err)
 	}
 }

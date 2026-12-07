@@ -17,6 +17,7 @@ import time
 from chromiumos.test.lab.api.passport import (
     video_tester_service_pb2 as video_pb2,
 )
+import grpc
 from ucd import server
 from ucd import translate
 import UniTAP
@@ -218,18 +219,119 @@ class Ucd422Server(server.UcdServer):
     @server.synchronized
     @log_functionality.logger
     def StartEventCapture(self, request, context):
-        """Starts the event capture with the specified filters."""
+        """Starts the HDMI RX event capture with the specified filters.
+
+        Without hdrx_config, captures HPD and I2C events only. Stops any
+        active event capture before reconfiguring the filters.
+        """
+        del context
         self._check_serial_active(request.id)
-        logging.info("NoOp StartEventCapture")
+        if self._port_rx is None:
+            raise RuntimeError(
+                "HDMI RX port is not initialized; select a role first."
+            )
+
+        event_config_rx = self._port_rx.event_capturer.event_filter(
+            UniTAP.EventFilterHdRx
+        )
+        # Default to HPD + I2C (never enable INFO by default; it spams
+        # ~300+ AVI/Audio InfoFrames/sec on steady-state HDMI).
+        cfg = (
+            request.hdrx_config
+            if request.HasField("hdrx_config")
+            else video_pb2.HdRxEventCaptureConfig(
+                hpd_events=True, i2c_events=True
+            )
+        )
+
+        event_config_rx.config_hpd_events(cfg.hpd_events)
+        # Without explicit types UniTAP writes all-zero SCDC/HDCP/InfoFrame
+        # select masks, so the tester logs none of them.
+        event_config_rx.config_i2c_events(
+            cfg.i2c_events,
+            cfg.i2c_events,
+            cfg.i2c_events,
+            cfg.i2c_events,
+            *UniTAP.EventI2CSCDC,
+            *UniTAP.EventI2CHDCP,
+        )
+        event_config_rx.config_packets_events(
+            cfg.info_frame_events, *UniTAP.EventInfoFrame
+        )
+        event_config_rx.config_cec_events(cfg.cec_events)
+
+        # Stay inactive until start() succeeds, so a failed restart is visible.
+        self._event_capture_active = False
+        self._port_rx.event_capturer.stop()
+        self._configure_event_capturer_checked(
+            self._port_rx.event_capturer,
+            event_config_rx,
+            self._get_rx_port_io(),
+        )
+        self._port_rx.event_capturer.start()
+        self._verify_event_capture_started((self._port_rx.event_capturer,))
+        self._event_capture_active = True
+
         return video_pb2.StartEventCaptureResponse()
 
     @server.synchronized
     @log_functionality.logger
-    def StopEventCapture(self, request, context):
-        """Stops the event capture and optionally gets the capture files."""
+    def DrainEventCapture(self, request, context):
+        """Drains a bounded snapshot of buffered HDMI RX events.
+
+        Reads at most 4,096 events per call; the rest stay in the tester
+        buffer for the next drain or StopEventCapture. Aborts with
+        FAILED_PRECONDITION if capture is not active or no role is set.
+        """
         self._check_serial_active(request.id)
-        logging.info("NoOp StopEventCapture")
-        return video_pb2.StopEventCaptureResponse()
+        if not self._event_capture_active or self._port_rx is None:
+            msg = "HDMI RX event capture is not active"
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, msg)
+            raise RuntimeError(msg)
+        events = self._drain_event_capturers((self._port_rx.event_capturer,))
+        return video_pb2.DrainEventCaptureResponse(
+            summary=self._summarize_events(events)
+        )
+
+    @server.synchronized
+    def StopEventCapture(self, request, context):
+        """Stops HDMI RX event capture and returns summary and optional HTML."""
+        del context
+        self._check_serial_active(request.id)
+        logging.info("Running StopEventCapture")
+        self._event_capture_active = False
+        if self._port_rx is None:
+            raise RuntimeError(
+                "HDMI RX port is not initialized; select a role first."
+            )
+
+        capture_result_rx = self._stop_and_pop_event_results(
+            (self._port_rx.event_capturer,)
+        )[0]
+        logging.info(
+            "StopEventCapture results: %d HDMI RX events",
+            len(capture_result_rx.buffer),
+        )
+        summary = self._summarize_events(capture_result_rx.buffer)
+
+        if not request.generate_reports:
+            return video_pb2.StopEventCaptureResponse(summary=summary)
+
+        fw_parts = self._get_fw_info().split("|")
+        if len(fw_parts) >= 3:
+            self._update_event_capturer_fw_version(self._port_rx, fw_parts[2])
+
+        with server.temp_file_path(suffix=".html") as rx_path:
+            capture_result_rx.save_to_file_all_events(
+                file_format=UniTAP.EventFileFormat.HTML, path=rx_path
+            )
+            with open(rx_path, "rb") as f_rx:
+                hdrx_html = f_rx.read()
+
+        return video_pb2.StopEventCaptureResponse(
+            hdrx_capture_html=hdrx_html,
+            summary=summary,
+        )
 
     @server.synchronized
     @log_functionality.logger
@@ -247,8 +349,14 @@ class Ucd422Server(server.UcdServer):
         self._pending_hdmi_mode = None
         self._hpd_asserted_at = None
 
-    def _has_latched_hdmi_timing(self, port_io) -> bool:
-        """Checks TSI_HDRX_VIDEO_MODE_R for non-zero active timing."""
+    def _has_latched_hdmi_timing(
+        self, port_io, raise_on_tsi_error: bool = False
+    ) -> bool:
+        """Checks TSI_HDRX_VIDEO_MODE_R for non-zero active timing.
+
+        Unlatched 0x0 timing still returns rc > 0; rc < 0 is a USB/TSI
+        failure, raised as RuntimeError if raise_on_tsi_error.
+        """
         if port_io is None:
             return True
         res = port_io.get(
@@ -256,14 +364,13 @@ class Ucd422Server(server.UcdServer):
             ctypes.c_uint32,
             self._HDMI_VIDEO_MODE_DWORD_COUNT,
         )
-        if (
-            not isinstance(res, tuple)
-            or len(res) < 2
-            or not isinstance(res[0], int)
-            or isinstance(res[0], bool)
-        ):
+        if not self._is_tsi_reply(res):
             return True
         if res[0] < 0:
+            if raise_on_tsi_error:
+                raise RuntimeError(
+                    f"TSI_HDRX_VIDEO_MODE_R read failed ({res[0]})"
+                )
             return False
         dwords = res[1]
         if not isinstance(dwords, (list, tuple)) or len(dwords) < 4:
@@ -271,7 +378,7 @@ class Ucd422Server(server.UcdServer):
         # HdmiVideoMode layout: [h_total, v_total, h_active, v_active, ...]
         return dwords[2] > 0 and dwords[3] > 0
 
-    def _log_and_recover_unlatched_rx(self) -> None:
+    def _log_and_recover_unlatched_rx(self, recover_hpd: bool) -> None:
         """Logs RX link state on 0x0 timing and re-pulses HPD if stuck.
 
         WORKAROUND (remove once b/586509400 is fixed in UCD-422 FW):
@@ -303,7 +410,7 @@ class Ucd422Server(server.UcdServer):
         except Exception as e:  # pylint: disable=broad-except
             logging.warning("Failed to read UCD-422 RX link state: %s", e)
             return
-        if not stuck:
+        if not stuck or not recover_hpd:
             return
         logging.warning(
             "UCD-422 RX TMDS locked but timing not latched; re-pulsing "
@@ -340,17 +447,44 @@ class Ucd422Server(server.UcdServer):
                     "Failed to stop live capture after stream status: %s", e
                 )
 
+    def _check_crc_rx_health(self, port_io) -> bool:
+        """Returns whether HDMI timing is latched, raising on TSI errors."""
+        return self._has_latched_hdmi_timing(port_io, raise_on_tsi_error=True)
+
+    def _prepare_crc_stream(
+        self,
+        stream_id: int,
+        port_io,
+        rx_health: bool | None = None,
+        recover_hpd: bool = False,
+    ) -> None:
+        """Guards against unlatched HDMI timing that would stall CRC reads.
+
+        CaptureFrameCrcs is passive, so only _read_stream_status may re-pulse
+        HPD; a pulse there would inject a hotplug into the measurement. The
+        CRC path also raises TSI read failures as RuntimeError (infra error)
+        instead of reporting them as unavailable video.
+        """
+        del stream_id
+        strict = not recover_hpd
+        latched = (
+            self._has_latched_hdmi_timing(port_io, strict)
+            if rx_health is None
+            else rx_health
+        )
+        if not latched:
+            time.sleep(self._HDMI_TIMING_RELATCH_WAIT_SEC)
+            if not self._has_latched_hdmi_timing(port_io, strict):
+                self._log_and_recover_unlatched_rx(recover_hpd)
+                raise ValueError("Video is not available.")
+
     def _read_stream_status(self, stream_id: int):
         # StatusRx.__check_video() checks `result > 0` on TSI_HDRX_VIDEO_MODE_R,
         # which libTSI sets to 13 even when h_active/v_active are 0. Calling
         # StatusRx.stream() on 0x0 then reads TSI_VIDCAP_SIGNAL_CRC_R, starting
         # live capture on an unlatched stream and stalling 10s in bulk timeouts.
         port_io = self._get_rx_port_io()
-        if not self._has_latched_hdmi_timing(port_io):
-            time.sleep(self._HDMI_TIMING_RELATCH_WAIT_SEC)
-            if not self._has_latched_hdmi_timing(port_io):
-                self._log_and_recover_unlatched_rx()
-                raise ValueError("Video is not available.")
+        self._prepare_crc_stream(stream_id, port_io, recover_hpd=True)
         # Workaround for b/586509400 / b/592299690: on 4K60,
         # TSI_HDRX_VIDEO_MODE_R can briefly drop to 0x0 during
         # StatusRx.stream()'s 1 s sleep while TMDS stays locked with zero

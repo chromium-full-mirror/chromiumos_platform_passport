@@ -21,9 +21,11 @@ import logging
 import math
 import os
 import re
+import struct
 import tempfile
 import threading
 import time
+import types
 from typing import Any
 
 # pylint: disable=import-error
@@ -202,6 +204,7 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
     - AttachVideoTester
     - StartEventCapture
     - StopEventCapture
+    - DrainEventCapture
     - _get_number_of_video_streams
     - _role_set_quirks
     """
@@ -212,7 +215,35 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
     _TSI_CAP_CMD_START = 1
     _TSI_CAP_CMD_STOP = 2
     _TSI_CAP_CONFIG = 0x302
+    _TSI_CAP_CONFIG_EVENT = 1 << 5
     _TSI_USBC_FLUSH_BULK_PIPES_W = 0x5002C004
+    _TSI_VIDCAP_SIGNAL_CRC_R = 0x10380
+    # FPGA FIFO counter is 8-bit (max 255); >=300 hangs.
+    _MAX_CRC_FRAMES_PER_CALL = 240
+    # ~60s at 60Hz; bounds UcdServer._lock hold time and response size.
+    _MAX_CRC_FRAME_COUNT = 3600
+    # Cap each live DrainEventCapture read to a single snapshot of at most this
+    # many events so high-rate filters cannot hold UcdServer._lock indefinitely.
+    _MAX_DRAIN_EVENTS = 4096
+    _TSI_EVCAP_DATA_R = 0x365
+    _TSI_EVCAP_COUNT_R = 0x366
+    _TSI_EVCAP_CTRL = 0x367
+    _EVT_TYPE_I2C = 2
+    _EVT_TYPE_I2C_PLAIN_TEXT = 13
+    _EVT_TYPE_HPD = 3
+    _EVT_TYPE_DP_AUX = 5
+    _EVT_TYPE_DP_MSA_CHG = 11
+    _EVT_TYPE_DP_VBID_CHG = 12
+    _EVT_TYPE_DP_LINK_PAT = 15
+    _NOTABLE_EVENT_TYPES = frozenset(
+        {
+            _EVT_TYPE_HPD,
+            _EVT_TYPE_DP_MSA_CHG,
+            _EVT_TYPE_DP_VBID_CHG,
+            _EVT_TYPE_DP_LINK_PAT,
+        }
+    )
+    _MAX_NOTABLE_EVENT_BRIEFS = 20
     _ROLE_SELECT_RETRIES = 2
     # Minimum capture memory the device must report in its info string; 0
     # disables the check (overridden per device type).
@@ -283,6 +314,16 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
 
     def StopEventCapture(self, request, context):
         """Stops the event capture and optionally gets the capture files."""
+        raise NotImplementedError("Method not implemented!")
+
+    def DrainEventCapture(self, request, context):
+        """Drains buffered events and returns a summary without stopping.
+
+        Reads at most 4,096 events per underlying Capturer per call; the
+        rest stay in the tester buffer for the next drain or
+        StopEventCapture. Aborts with FAILED_PRECONDITION if capture is not
+        active or the ports are not initialized.
+        """
         raise NotImplementedError("Method not implemented!")
 
     def _get_number_of_video_streams(self):
@@ -357,13 +398,18 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
 
     def _get_rx_port_io(self):
         """Returns the underlying PortIO instance for the RX port, if any."""
-        if self._port_rx is None:
+        return self._get_port_io(self._port_rx)
+
+    @staticmethod
+    def _get_port_io(port):
+        """Returns the underlying PortIO instance for port, if any."""
+        if port is None:
             return None
-        port_dict = getattr(self._port_rx, "__dict__", {})
+        port_dict = getattr(port, "__dict__", {})
         if "_TSIPort__io" in port_dict:
-            return self._port_rx._TSIPort__io
-        return getattr(self._port_rx, "_Port__io", None) or getattr(
-            self._port_rx, "_TSIPort__io", None
+            return port._TSIPort__io
+        return getattr(port, "_Port__io", None) or getattr(
+            port, "_TSIPort__io", None
         )
 
     def _clear_sdk_capturer_buffers(self) -> None:
@@ -409,6 +455,281 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
         if isinstance(fw_dict, dict):
             # Same sanitizing UniTAP 3.12 applies before HTML substitution.
             fw_dict["ucd_fw_version"] = fw_version.replace("\r\n", "")
+
+    @staticmethod
+    def _is_tsi_reply(res) -> bool:
+        """True if res looks like a DeviceIO (TSI_RESULT, value, ...) tuple."""
+        return (
+            isinstance(res, tuple)
+            and len(res) >= 2
+            and isinstance(res[0], int)
+            and not isinstance(res[0], bool)
+        )
+
+    @staticmethod
+    def _checked_evcap_get(device_io, reg: int, *args) -> tuple:
+        """Reads an event capture register, raising on TSI_RESULT < 0."""
+        res = device_io.get(reg, *args)
+        if res[0] < 0:
+            raise RuntimeError(f"TSI read 0x{reg:X} failed with error {res[0]}")
+        return res
+
+    @classmethod
+    def _stop_event_capturers(cls, event_capturers) -> None:
+        """Stops event capture, raising if the tester rejects the stop.
+
+        UniTAP's EventCapturer.stop() drops the TSI_EVCAP_CTRL write result,
+        so a dead tester (or a failed stop that keeps events streaming into
+        the unbounded pop_all_elements_as_result_object()) looks like an
+        empty capture. Write it checked first, once per shared Capturer.
+        """
+        seen_capturers: list[Any] = []
+        for event_capturer in event_capturers:
+            capturer = getattr(event_capturer, "_EventCapturer__capturer", None)
+            device_io = getattr(capturer, "device", None)
+            if callable(getattr(device_io, "set", None)) and cls._first_use(
+                capturer, seen_capturers
+            ):
+                rc = device_io.set(cls._TSI_EVCAP_CTRL, 0)
+                if cls._is_tsi_error(rc):
+                    raise RuntimeError(
+                        f"Stopping event capture failed with error {rc}"
+                    )
+            event_capturer.stop()
+
+    @staticmethod
+    def _first_use(capturer, seen_capturers: list[Any]) -> bool:
+        """True, and records capturer, the first time a Capturer is seen.
+
+        One Capturer can back several ports (TX and RX on UCD-500).
+        """
+        if any(capturer is seen for seen in seen_capturers):
+            return False
+        seen_capturers.append(capturer)
+        return True
+
+    @staticmethod
+    def _evcap_device_io(event_capturer) -> tuple[Any, Any]:
+        """Returns (Capturer, DeviceIO or None) behind an EventCapturer."""
+        capturer = getattr(event_capturer, "_EventCapturer__capturer", None)
+        device_io = getattr(capturer, "device", None)
+        if not callable(getattr(device_io, "get", None)):
+            device_io = None
+        return capturer, device_io
+
+    @staticmethod
+    def _is_tsi_error(rc) -> bool:
+        """True if rc is a negative TSI_RESULT code."""
+        return isinstance(rc, int) and not isinstance(rc, bool) and rc < 0
+
+    @classmethod
+    def _configure_event_capturer_checked(
+        cls, event_capturer, event_filter, port_io
+    ) -> None:
+        """Configures event_capturer, raising if the tester rejects a filter.
+
+        UniTAP's configure_capturer() drops the TSI_RESULT of each
+        TSIX_TS_SetPortConfigItem write, so a rejected write leaves stale
+        filters behind a capture that looks configured. Repeat the same
+        writes through the port's PortIO (same device handle and port
+        index), checked. Skips the check if the filter or IO is unknown.
+        """
+        event_capturer.configure_capturer(event_filter)
+        items = getattr(event_filter, "additional_filter", None)
+        control_ci = getattr(event_filter, "_control_ci", None)
+        if (
+            port_io is None
+            or not isinstance(items, list)
+            or not isinstance(control_ci, int)
+        ):
+            return
+        writes = [(item.ci_control, item.value) for item in items]
+        writes.append((control_ci, event_filter.config))
+        for ci, value in writes:
+            rc = port_io.set(
+                ci,
+                value,
+                ctypes.c_uint32,
+                data_count=len(value) if isinstance(value, list) else 1,
+            )
+            if cls._is_tsi_error(rc):
+                raise RuntimeError(f"Event filter write 0x{ci:X} failed ({rc})")
+
+    @classmethod
+    def _verify_event_capture_started(cls, event_capturers) -> None:
+        """Raises RuntimeError unless the tester reports event capture on.
+
+        UniTAP's EventCapturer.start() drops the TSI_RESULT of its writes,
+        so a dead tester or a rejected start looks like a running capture
+        that never sees events. Reads TSI_EVCAP_CTRL and TSI_CAP_CONFIG back
+        once per shared Capturer (skipping IO it cannot read); on failure,
+        stops every capturer (best effort) before raising. Capturer.status
+        is not checked: libTSI rejects TSI_W_CAP_COMMAND start (-39) for an
+        event-only capture, so it is never Running here.
+        """
+        seen_capturers: list[Any] = []
+        error = None
+        for event_capturer in event_capturers:
+            capturer, device_io = cls._evcap_device_io(event_capturer)
+            if (
+                not cls._first_use(capturer, seen_capturers)
+                or device_io is None
+            ):
+                continue
+            ctrl = device_io.get(cls._TSI_EVCAP_CTRL, ctypes.c_uint32)
+            config = device_io.get(cls._TSI_CAP_CONFIG, ctypes.c_uint32)
+            if not (cls._is_tsi_reply(ctrl) and cls._is_tsi_reply(config)):
+                continue
+            if ctrl[0] < 0 or config[0] < 0:
+                error = f"TSI read failed ({ctrl[0]}, {config[0]})"
+            elif (ctrl[1] & 0xFF) != 1 or not (
+                config[1] & cls._TSI_CAP_CONFIG_EVENT
+            ):
+                error = (
+                    f"tester reports TSI_EVCAP_CTRL=0x{ctrl[1]:X},"
+                    f" TSI_CAP_CONFIG=0x{config[1]:X}"
+                )
+            if error:
+                break
+        if error is None:
+            return
+        for event_capturer in event_capturers:
+            try:
+                event_capturer.stop()
+            except Exception as e:  # pylint: disable=broad-except
+                logging.warning("Failed to stop event capture: %s", e)
+        raise RuntimeError(f"Starting event capture failed: {error}")
+
+    @classmethod
+    def _read_events_checked(cls, device_io, max_events) -> list[Any] | None:
+        """Reads pending events via TSI_EVCAP_COUNT_R / TSI_EVCAP_DATA_R.
+
+        UniTAP's Capturer drops negative TSI_RESULT codes, turning a dead
+        tester into an empty, truncated or zero-filled read, so read the
+        registers directly and raise on errors. Reads a snapshot of at most
+        max_events (None: all of it). Returns None if the IO is unknown.
+        """
+        res = device_io.get(cls._TSI_EVCAP_COUNT_R, ctypes.c_uint32)
+        if not cls._is_tsi_reply(res):
+            return None
+        if res[0] < 0:
+            raise RuntimeError(
+                f"TSI read 0x{cls._TSI_EVCAP_COUNT_R:X} failed"
+                f" with error {res[0]}"
+            )
+        available = res[1]
+        to_read = (
+            available if max_events is None else min(available, max_events)
+        )
+        if available > to_read:
+            logging.warning(
+                "Event buffer has %d pending events; draining capped batch"
+                " of %d",
+                available,
+                to_read,
+            )
+        events: list[Any] = []
+        for _ in range(to_read):
+            size = cls._checked_evcap_get(
+                device_io, cls._TSI_EVCAP_DATA_R, None, 0
+            )[0]
+            if size <= 0:
+                break
+            # DeviceIO (TSIX) returns a raw c_ubyte array, or an int when
+            # size == 1.
+            rc, raw = cls._checked_evcap_get(
+                device_io, cls._TSI_EVCAP_DATA_R, ctypes.c_ubyte, size
+            )[:2]
+            if rc <= 0:
+                break
+            data = [raw] if isinstance(raw, int) else raw[:rc]
+            events.append(types.SimpleNamespace(data=bytearray(data)))
+        return events
+
+    @classmethod
+    def _read_events_once(
+        cls, event_capturers, max_events
+    ) -> list[list[Any] | None]:
+        """Returns checked reads per EventCapturer, one per shared Capturer.
+
+        Later ports on an already read Capturer get []. None means the IO
+        is unknown and the caller must fall back to UniTAP.
+        """
+        read_capturers: list[Any] = []
+        per_capturer: list[list[Any] | None] = []
+        for event_capturer in event_capturers:
+            capturer, device_io = cls._evcap_device_io(event_capturer)
+            events = None
+            if device_io is not None:
+                if any(capturer is seen for seen in read_capturers):
+                    events = []
+                else:
+                    events = cls._read_events_checked(device_io, max_events)
+                    if events is not None:
+                        read_capturers.append(capturer)
+            per_capturer.append(events)
+        return per_capturer
+
+    @classmethod
+    def _stop_and_pop_event_results(cls, event_capturers) -> list[Any]:
+        """Stops event capture and pops one result object per EventCapturer.
+
+        Once the checked stop succeeds the buffer is finite, so it is read
+        whole with checked TSI reads into a fresh ResultEventObject sharing
+        the capturer's fw_info dict (for the HTML report), instead of
+        UniTAP's pop_all_elements_as_result_object(), which silently
+        truncates on a USB failure. A Capturer shared by several ports is
+        read once.
+        """
+        cls._stop_event_capturers(event_capturers)
+        results: list[Any] = []
+        for event_capturer, events in zip(
+            event_capturers, cls._read_events_once(event_capturers, None)
+        ):
+            if events is None:
+                results.append(
+                    event_capturer.pop_all_elements_as_result_object()
+                )
+                continue
+            result = event_capturer.capture_result
+            fw_info = getattr(event_capturer, "_EventCapturer__fw_info", None)
+            if isinstance(fw_info, dict) and result is not None:
+                # Fresh, like UniTAP's pop: ResultEventObject keeps stale
+                # parsed events after a failed save_to_file_all_events().
+                result = type(result)(fw_info)
+            result.buffer[:] = events
+            results.append(result)
+        return results
+
+    @classmethod
+    def _drain_event_capturers(cls, event_capturers) -> list[Any]:
+        """Drains a bounded snapshot of buffered events from event_capturers.
+
+        UniTAP's pop_all_elements_as_result_object() loops while
+        get_available_events_count() > 0 with no cap, which can spin
+        indefinitely under high-rate filters (HDMI InfoFrames, DP SDP/AUX)
+        while holding UcdServer._lock. Snapshot the pending count once and cap
+        to _MAX_DRAIN_EVENTS per underlying Capturer instead. Registers are
+        read directly because UniTAP's Capturer drops negative TSI_RESULT
+        codes, turning a dead tester into an empty or zero-filled drain.
+        """
+        drained: list[Any] = []
+        for event_capturer, events in zip(
+            event_capturers,
+            cls._read_events_once(event_capturers, cls._MAX_DRAIN_EVENTS),
+        ):
+            if events is not None:
+                drained.extend(events)
+                continue
+            logging.warning(
+                "UniTAP EventCapturer internals changed; draining without the"
+                " %d-event cap",
+                cls._MAX_DRAIN_EVENTS,
+            )
+            drained.extend(
+                event_capturer.pop_all_elements_as_result_object().buffer
+            )
+        return drained
 
     def _remove_from_tsilib_device_list(self, dev) -> None:
         """Ensures a closed TSIDevice is removed from TsiLib's device list."""
@@ -483,6 +804,89 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
                 logging.debug(
                     "Failed to re-arm event capture after video stop: %s", e
                 )
+
+    @classmethod
+    def _summarize_events(cls, events) -> video_pb2.EventCaptureSummary:
+        """Counts buffered event packets by header type and extracts briefs."""
+        summary = video_pb2.EventCaptureSummary()
+        notable_raw: list[tuple[int, bytes]] = []
+
+        for ev in events:
+            data = getattr(ev, "data", None)
+            if not isinstance(data, (bytes, bytearray, memoryview)):
+                continue
+            if len(data) < 24:
+                continue
+            raw_bytes = bytes(data)
+            # 12B TSI header + >=12B payload; type is low byte of dword 5.
+            ptype = struct.unpack_from("<I", raw_bytes, 20)[0] & 0xFF
+            summary.total_events += 1
+
+            if ptype == UcdServer._EVT_TYPE_HPD:
+                summary.hpd_events += 1
+            elif ptype == UcdServer._EVT_TYPE_DP_MSA_CHG:
+                summary.dp_msa_change_events += 1
+            elif ptype == UcdServer._EVT_TYPE_DP_VBID_CHG:
+                summary.dp_vbid_change_events += 1
+            elif ptype == UcdServer._EVT_TYPE_DP_LINK_PAT:
+                summary.dp_link_pattern_events += 1
+            elif ptype == UcdServer._EVT_TYPE_DP_AUX:
+                summary.dp_aux_events += 1
+            elif ptype in (
+                UcdServer._EVT_TYPE_I2C,
+                UcdServer._EVT_TYPE_I2C_PLAIN_TEXT,
+            ):
+                summary.hdmi_i2c_events += 1
+            else:
+                summary.other_events += 1
+
+            if (
+                ptype in UcdServer._NOTABLE_EVENT_TYPES
+                and len(notable_raw) < UcdServer._MAX_NOTABLE_EVENT_BRIEFS
+            ):
+                notable_raw.append((ptype, raw_bytes))
+
+        if notable_raw:
+            briefs: list[str] = []
+            try:
+                # UniTAP may be a MagicMock in unit tests without submodules.
+                tsi_mod = getattr(
+                    getattr(getattr(UniTAP, "libs", None), "lib_tsi", None),
+                    "tsi",
+                    None,
+                )
+                parser_cls = getattr(tsi_mod, "TSIEventParser", None)
+                if parser_cls is None:
+                    # pylint: disable=import-outside-toplevel,import-error
+                    from UniTAP.libs.lib_tsi import tsi as tsi_mod
+
+                    parser_cls = tsi_mod.TSIEventParser
+
+                with parser_cls() as parser:
+                    for ptype, raw_bytes in notable_raw:
+                        brief = ""
+                        try:
+                            res = parser.parse(raw_bytes, to_dict=True)
+                            if (
+                                cls._is_tsi_reply(res)
+                                and res[0] >= 0
+                                and isinstance(res[1], dict)
+                            ):
+                                ev_type = str(res[1].get("type") or "").strip()
+                                ev_brief = str(
+                                    res[1].get("brief") or ""
+                                ).strip()
+                                brief = ": ".join(
+                                    part for part in (ev_type, ev_brief) if part
+                                )
+                        except Exception:  # pylint: disable=broad-except
+                            brief = ""
+                        briefs.append(brief or f"type={ptype}")
+            except Exception:  # pylint: disable=broad-except
+                briefs = [f"type={ptype}" for ptype, _ in notable_raw]
+            summary.notable_event_briefs.extend(briefs)
+
+        return summary
 
     def _reset_video_capturer_pipeline(self) -> None:
         """Force-clears the video capturer pipeline and FPGA capture state."""
@@ -1753,6 +2157,161 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
             res.append(stream_info)
 
         return video_pb2.GetStreamInfoVideoTesterResponse(streams=res)
+
+    def _check_crc_rx_health(self, port_io) -> Any:
+        """Device-specific checked TSI read before the stream count.
+
+        UniTAP status wrappers drop negative TSI_RESULT codes, so a dead
+        tester would otherwise look like a DUT with no active streams.
+        Returns the state read, passed on to _prepare_crc_stream().
+        """
+        del port_io
+
+    def _prepare_crc_stream(
+        self, stream_id: int, port_io, rx_health: Any = None
+    ) -> None:
+        """Device-specific stream selection or readiness check before CRCs.
+
+        CaptureFrameCrcs passes what _check_crc_rx_health() returned.
+        """
+        del stream_id, port_io, rx_health
+
+    # Do not use @log_functionality.logger: responses carry up to 3,600 CRCs.
+    @synchronized
+    def CaptureFrameCrcs(self, request, context):
+        """Captures per-frame hardware CRCs in <=240-frame FIFO batches.
+
+        Aborts with INVALID_ARGUMENT if frame_count is outside [1, 3600] or
+        id_stream is negative or >= the active stream count, and with
+        FAILED_PRECONDITION if the RX port is not initialized, no stream is
+        active, DP RX DSC is active, the DP link is not trained or id_stream
+        has no active MSA (UCD-500), or HDMI timing is not latched
+        (UCD-422). TSI errors raise RuntimeError. Holds the tester lock for
+        the whole capture, checking for client cancellation between
+        batches, and always stops the live capture it started.
+        """
+        logging.info(
+            "Running CaptureFrameCrcs for stream %d (%d frames) on device %s",
+            request.id_stream,
+            request.frame_count,
+            request.id,
+        )
+        self._check_serial_active(request.id)
+
+        if (
+            request.frame_count <= 0
+            or request.frame_count > self._MAX_CRC_FRAME_COUNT
+        ):
+            msg = (
+                "frame_count must be in [1,"
+                f" {self._MAX_CRC_FRAME_COUNT}], got {request.frame_count}"
+            )
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, msg)
+            raise ValueError(msg)
+
+        if request.id_stream < 0:
+            msg = f"id_stream must be non-negative, got {request.id_stream}"
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, msg)
+            raise ValueError(msg)
+
+        port_io = self._get_rx_port_io()
+        if port_io is None:
+            msg = "RX port IO is unavailable for CaptureFrameCrcs"
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, msg)
+            raise RuntimeError(msg)
+
+        # Subclasses return the state; the base hook returns None.
+        # pylint: disable-next=assignment-from-no-return
+        rx_health = self._check_crc_rx_health(port_io)
+        try:
+            active_streams = self._get_number_of_video_streams()
+        except RuntimeError:
+            active_streams = None
+
+        if active_streams is not None:
+            if active_streams <= 0:
+                msg = (
+                    "DUT is not driving valid video on stream"
+                    f" {request.id_stream} (0 active streams)"
+                )
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, msg)
+                raise RuntimeError(msg)
+            if request.id_stream >= active_streams:
+                msg = (
+                    f"Requested stream {request.id_stream} exceeds available"
+                    f" streams ({active_streams})"
+                )
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, msg)
+                raise ValueError(msg)
+
+        try:
+            self._prepare_crc_stream(request.id_stream, port_io, rx_health)
+        except ValueError as e:
+            msg = (
+                f"Stream {request.id_stream} is not ready for CRC capture: {e}"
+            )
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, msg)
+            raise
+
+        crcs: list[video_pb2.FrameCrc] = []
+        batch_start_indices: list[int] = []
+        remaining = int(request.frame_count)
+        try:
+            while remaining > 0:
+                # Release the lock early if the caller gave up mid-capture.
+                if not context.is_active():
+                    raise RuntimeError("Client canceled CaptureFrameCrcs")
+                batch = min(remaining, self._MAX_CRC_FRAMES_PER_CALL)
+                res = port_io.get(
+                    self._TSI_VIDCAP_SIGNAL_CRC_R,
+                    ctypes.c_uint16,
+                    3 * batch,
+                )
+                if not self._is_tsi_reply(res):
+                    raise RuntimeError(
+                        f"Unexpected TSI_VIDCAP_SIGNAL_CRC_R response: {res!r}"
+                    )
+                rc = res[0]
+                raw = res[1]
+                if rc < 0:
+                    raise RuntimeError(
+                        f"TSI_VIDCAP_SIGNAL_CRC_R failed with error {rc}"
+                    )
+                # rc is bytes read (6 per frame); raw is padded to 3 * batch.
+                got_frames = min(batch, rc // 6, len(raw) // 3)
+                if got_frames <= 0:
+                    raise RuntimeError(
+                        f"TSI_VIDCAP_SIGNAL_CRC_R returned 0 frames (rc={rc})"
+                    )
+                batch_start_indices.append(len(crcs))
+                for i in range(got_frames):
+                    base = i * 3
+                    crcs.append(
+                        video_pb2.FrameCrc(
+                            r=int(raw[base]),
+                            g=int(raw[base + 1]),
+                            b=int(raw[base + 2]),
+                        )
+                    )
+                remaining -= got_frames
+        finally:
+            try:
+                port_io.set(self._TSI_W_CAP_COMMAND, self._TSI_CAP_CMD_STOP)
+            except Exception as e:  # pylint: disable=broad-except
+                logging.warning(
+                    "Failed to stop live capture after CaptureFrameCrcs: %s", e
+                )
+
+        logging.info(
+            "CaptureFrameCrcs captured %d frames in %d batches on stream %d",
+            len(crcs),
+            len(batch_start_indices),
+            request.id_stream,
+        )
+        return video_pb2.CaptureFrameCrcsResponse(
+            crcs=crcs,
+            batch_start_indices=batch_start_indices,
+        )
 
     @synchronized
     @log_functionality.logger

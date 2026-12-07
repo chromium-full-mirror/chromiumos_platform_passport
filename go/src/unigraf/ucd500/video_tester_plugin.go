@@ -238,6 +238,22 @@ func (s *videoTesterPlugin) StopEventCapture(
 	return s.unigraf_control_client.StopEventCapture(ctx, req)
 }
 
+// Runs DrainEventCapture.
+func (s *videoTesterPlugin) DrainEventCapture(
+	ctx context.Context,
+	req *passport.DrainEventCaptureRequest,
+) (*passport.DrainEventCaptureResponse, error) {
+	return s.unigraf_control_client.DrainEventCapture(ctx, req)
+}
+
+// Runs CaptureFrameCrcs.
+func (s *videoTesterPlugin) CaptureFrameCrcs(
+	ctx context.Context,
+	req *passport.CaptureFrameCrcsRequest,
+) (*passport.CaptureFrameCrcsResponse, error) {
+	return s.unigraf_control_client.CaptureFrameCrcs(ctx, req)
+}
+
 // Runs PowerCycle.
 func (s *videoTesterPlugin) PowerCycle(
 	ctx context.Context,

@@ -6,11 +6,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import enum
 import itertools
 import os
+import site
 import sys
 import threading
+import time
 import types
 from typing import Any
 import unittest
@@ -23,7 +26,15 @@ _CONFIG_PYTHON = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "../../../../../config/python")
 )
 if os.path.isdir(_CONFIG_PYTHON) and _CONFIG_PYTHON not in sys.path:
-    sys.path.insert(0, _CONFIG_PYTHON)
+    # After PYTHONPATH entries (so they win) but before site-packages.
+    _SITE_DIRS = set(site.getsitepackages() + [site.getusersitepackages()])
+    sys.path.insert(
+        next(
+            (i for i, p in enumerate(sys.path) if p in _SITE_DIRS),
+            len(sys.path),
+        ),
+        _CONFIG_PYTHON,
+    )
 
 
 # Provide lightweight fallback modules when running without grpc or PIL.
@@ -42,7 +53,11 @@ except ModuleNotFoundError:
         INTERNAL = 13
         UNAVAILABLE = 14
 
+    class _RpcError(Exception):
+        """Stub gRPC error raised when running tests without grpcio."""
+
     grpc_stub.StatusCode = _StatusCode  # type: ignore[attr-defined]
+    grpc_stub.RpcError = _RpcError  # type: ignore[attr-defined]
     sys.modules["grpc"] = grpc_stub
 
     pb2_grpc_name = (
@@ -182,6 +197,22 @@ WEDGED_PD_FW_INFO = (
     "PDRX: 0.0.0, PDTX: 0.0.0|"
     "1.0|2048"
 )
+
+
+def _ucd500_rx_reply(reg, streams=1, ila=True, h_active=1920, v_active=1080):
+    """Fakes UCD-500 PortIO.get for DSC, link and MSA reads, else None."""
+    if reg == 0x2CD:
+        return (4, 0x55)  # DSC inactive (bit 1 == 0).
+    if reg == 0x2B0:
+        return (4, (1 << 16) if ila else 0)  # Bit 16 is ILA.
+    if reg == 0x50021048:
+        # Four 64-byte DpMsa structs as uint16; h/v_active are words 6/7.
+        raw = [0] * (4 * 32)
+        for i in range(streams):
+            raw[i * 32 + 6] = h_active
+            raw[i * 32 + 7] = v_active
+        return (streams * 64, raw, streams * 32)
+    return None
 
 
 # pylint: disable=protected-access
@@ -1507,6 +1538,8 @@ class TestUcd500Server(unittest.TestCase):
         rx_res = rx_capturer.pop_all_elements_as_result_object.return_value
         tx_res.save_to_file_all_events.side_effect = save_events
         rx_res.save_to_file_all_events.side_effect = save_events
+        tx_res.buffer = [self._make_event_packet(3)]
+        rx_res.buffer = [self._make_event_packet(5)]
 
         resp = self.server.StopEventCapture(
             video_pb2.StopEventCaptureRequest(
@@ -1514,6 +1547,7 @@ class TestUcd500Server(unittest.TestCase):
             ),
             self.context,
         )
+        self.assertEqual(resp.summary.total_events, 2)
         self.assertEqual(resp.dptx_capture_html, b"<html>events</html>")
         self.assertEqual(resp.dprx_capture_html, b"<html>events</html>")
         self.assertEqual(len(event_paths), 2)
@@ -2480,6 +2514,16 @@ class TestUcd500Server(unittest.TestCase):
         hdmi_server.OpenVideoTester(
             video_pb2.OpenVideoTesterRequest(id=FAKE_SERIAL), self.context
         )
+        # Role not selected yet -> _port_rx is None -> raises RuntimeError.
+        with self.assertRaises(RuntimeError):
+            hdmi_server.StartEventCapture(
+                video_pb2.StartEventCaptureRequest(id=FAKE_SERIAL), self.context
+            )
+        hdmi_server._port_rx = mock.MagicMock()
+        hdmi_ec = hdmi_server._port_rx.event_capturer
+        hdmi_ec.pop_all_elements_as_result_object.return_value = (
+            types.SimpleNamespace(buffer=[])
+        )
         start_resp = hdmi_server.StartEventCapture(
             video_pb2.StartEventCaptureRequest(id=FAKE_SERIAL), self.context
         )
@@ -2488,6 +2532,13 @@ class TestUcd500Server(unittest.TestCase):
         )
         self.assertIsInstance(start_resp, video_pb2.StartEventCaptureResponse)
         self.assertIsInstance(stop_resp, video_pb2.StopEventCaptureResponse)
+        hdmi_server._port_rx = None
+        hdmi_server._event_capture_active = True
+        with self.assertRaises(RuntimeError):
+            hdmi_server.StopEventCapture(
+                video_pb2.StopEventCaptureRequest(id=FAKE_SERIAL), self.context
+            )
+        self.assertFalse(hdmi_server._event_capture_active)
 
         # Verify RunComplianceTest cleans up both tmp_base and tmp_base.html
         self._open_and_set_role()
@@ -3558,6 +3609,1265 @@ class TestUcd500Server(unittest.TestCase):
                 ucd500.Ucd500Server()
             tsi.assert_called_once()
             self.assertTrue(any("bad elf" in m for m in logs.output))
+
+    @staticmethod
+    def _make_event_packet(ptype: int) -> types.SimpleNamespace:
+        buf = bytearray(24)
+        buf[20] = ptype & 0xFF
+        return types.SimpleNamespace(data=buf)
+
+    def test_summarize_events_counts_and_notable_briefs(self) -> None:
+        """Verifies _summarize_events counts, parser briefs, and 20-cap."""
+        events = [
+            types.SimpleNamespace(data=b"short"),
+            self._make_event_packet(3),  # HPD
+            self._make_event_packet(11),  # DP_MSA_CHG
+            self._make_event_packet(12),  # DP_VBID_CHG
+            self._make_event_packet(15),  # DP_LINK_PAT
+            self._make_event_packet(5),  # DP_AUX
+            self._make_event_packet(2),  # I2C
+            self._make_event_packet(13),  # I2C_PLAIN_TEXT (HDMI EDID/I2C)
+            self._make_event_packet(99),  # OTHER
+        ]
+        # Add 20 more HPD events so notable_event_briefs hits the 20-item cap.
+        events.extend(self._make_event_packet(3) for _ in range(20))
+
+        fake_parser = mock.MagicMock()
+        fake_parser.__enter__.return_value = fake_parser
+        fake_parser.parse.return_value = (
+            0,
+            {"type": "HPD", "brief": "HPD Low"},
+        )
+        with mock.patch.object(
+            UniTAP.libs.lib_tsi.tsi,
+            "TSIEventParser",
+            return_value=fake_parser,
+        ):
+            summary = self.server._summarize_events(events)
+
+        self.assertEqual(summary.total_events, 28)
+        self.assertEqual(summary.hpd_events, 21)
+        self.assertEqual(summary.dp_msa_change_events, 1)
+        self.assertEqual(summary.dp_vbid_change_events, 1)
+        self.assertEqual(summary.dp_link_pattern_events, 1)
+        self.assertEqual(summary.dp_aux_events, 1)
+        self.assertEqual(summary.hdmi_i2c_events, 2)
+        self.assertEqual(summary.other_events, 1)
+        self.assertEqual(len(summary.notable_event_briefs), 20)
+        self.assertEqual(summary.notable_event_briefs[0], "HPD: HPD Low")
+
+        # Verify parser failure falls back to type=<N> cleanly.
+        fake_parser.parse.side_effect = RuntimeError("parse boom")
+        with mock.patch.object(
+            UniTAP.libs.lib_tsi.tsi,
+            "TSIEventParser",
+            return_value=fake_parser,
+        ):
+            fallback_summary = self.server._summarize_events(
+                [self._make_event_packet(11)]
+            )
+        self.assertEqual(
+            list(fallback_summary.notable_event_briefs), ["type=11"]
+        )
+
+        # A negative TSI_RESULT from the parser also falls back.
+        fake_parser.parse.side_effect = None
+        fake_parser.parse.return_value = (-1, {"type": "HPD", "brief": "bad"})
+        with mock.patch.object(
+            UniTAP.libs.lib_tsi.tsi,
+            "TSIEventParser",
+            return_value=fake_parser,
+        ):
+            bad_summary = self.server._summarize_events(
+                [self._make_event_packet(11)]
+            )
+        self.assertEqual(list(bad_summary.notable_event_briefs), ["type=11"])
+
+    def test_ucd500_start_event_capture_bitmasks_and_link_pat_workaround(
+        self,
+    ) -> None:
+        """Verifies DP change bits (MSA/VBID) and 0x50021034 workaround."""
+        self._open_and_set_role()
+
+        class _FakeFilter:
+            def __init__(self) -> None:
+                self.config = 0
+                self.sdp_args = None
+                self.additional_filter = [
+                    types.SimpleNamespace(ci_control=1 << 5, value=[0, 0, 0])
+                ]
+
+            def config_hpd_events(self, enable: bool) -> None:
+                if enable:
+                    self.config |= 1 << 0
+
+            def config_aux_events(self, enable: bool) -> None:
+                if enable:
+                    self.config |= 1 << 2
+
+            def config_sdp_events(self, enable: bool, *sdp_types) -> None:
+                self.sdp_args = (enable, *sdp_types)
+
+            def config_link_pattern_events(self, enable: bool) -> None:
+                raise AssertionError("Overridden by the 0x20 workaround")
+
+            def config_aux_bw_events(self, enable: bool) -> None:
+                pass
+
+            def config_msa_events(self, enable: bool) -> None:
+                raise AssertionError("Must not call config_msa_events")
+
+            def config_vb_id_events(self, enable: bool) -> None:
+                raise AssertionError("Must not call config_vb_id_events")
+
+        rx_filter = _FakeFilter()
+        # Simulate stale HW bits being cleared.
+        rx_filter.config = (1 << 6) | (1 << 7)
+        tx_filter = mock.MagicMock()
+
+        def _event_filter(cls):
+            return tx_filter if cls is UniTAP.EventFilterDpTx else rx_filter
+
+        self.mock_port_rx.event_capturer.event_filter.side_effect = (
+            _event_filter
+        )
+        self.mock_port_tx.event_capturer.event_filter.side_effect = (
+            _event_filter
+        )
+
+        req = video_pb2.StartEventCaptureRequest(
+            id=FAKE_SERIAL,
+            dprx_config=video_pb2.DpRxEventCaptureConfig(
+                hpd_events=True,
+                msa_events=True,
+                vb_id_events=True,
+                link_pattern_events=True,
+                aux_events=True,
+                sdp_events=True,
+            ),
+        )
+        with mock.patch.object(ucd500.UniTAP, "EventSDP", ["vsc", "drm"]):
+            self.server.StartEventCapture(req, self.context)
+        # Every SDP type is passed so the SDP select mask is non-zero.
+        self.assertEqual(rx_filter.sdp_args, (True, "vsc", "drm"))
+
+        # MSA_CHANGE (1<<3), VBID_CHANGE (1<<4), LINK_PAT (1<<5), HPD (1<<0),
+        # AUX (1<<2) must be set; MSA_HW (1<<7) & VBID_HW (1<<6) cleared.
+        self.assertEqual(
+            rx_filter.config,
+            (1 << 0) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5),
+        )
+        self.assertEqual(rx_filter.additional_filter[0].ci_control, 0x50021034)
+        self.assertEqual(
+            rx_filter.additional_filter[0].value,
+            [0x000000FF, 0x000000FF, 0x00000000],
+        )
+
+        # Restart on the same, already patched filter (UniTAP returns the same
+        # instance) with the change and link pattern events off.
+        self.server.StartEventCapture(
+            video_pb2.StartEventCaptureRequest(
+                id=FAKE_SERIAL,
+                dprx_config=video_pb2.DpRxEventCaptureConfig(hpd_events=True),
+            ),
+            self.context,
+        )
+        self.assertEqual(rx_filter.config & ((1 << 3) | (1 << 4) | (1 << 5)), 0)
+        self.assertEqual(rx_filter.additional_filter[0].ci_control, 0x50021034)
+        self.assertEqual(rx_filter.additional_filter[0].value, [0, 0, 0])
+
+        # Also verify direct port_io.set fallback when additional_filter has no
+        # link pattern entry.
+        rx_filter.additional_filter = []
+        self.mock_port_rx._Port__io.set.reset_mock()
+        self.server.StartEventCapture(req, self.context)
+        self.mock_port_rx._Port__io.set.assert_called_with(
+            0x50021034,
+            [0x000000FF, 0x000000FF, 0x00000000],
+            mock.ANY,
+            data_count=3,
+        )
+
+        # A restart that fails after stop() leaves capture marked inactive,
+        # and a failed RX start stops the TX capture it already started.
+        self.assertTrue(self.server._event_capture_active)
+        self.mock_port_rx.event_capturer.start.side_effect = RuntimeError("x")
+        self.mock_port_tx.event_capturer.stop.reset_mock()
+        with self.assertRaises(RuntimeError):
+            self.server.StartEventCapture(req, self.context)
+        self.assertFalse(self.server._event_capture_active)
+        self.assertEqual(self.mock_port_tx.event_capturer.stop.call_count, 2)
+        self.mock_port_rx.event_capturer.start.side_effect = None
+
+    def test_ucd500_drain_and_stop_event_capture_summary(self) -> None:
+        """Verifies Ucd500Server DrainEventCapture and StopEventCapture."""
+        self._open_and_set_role()
+
+        # When capture is inactive, DrainEventCapture aborts.
+        with mock.patch.object(
+            self.context,
+            "abort",
+            side_effect=grpc.RpcError("FAILED_PRECONDITION"),
+        ) as mock_abort:
+            with self.assertRaises(grpc.RpcError):
+                self.server.DrainEventCapture(
+                    video_pb2.DrainEventCaptureRequest(id=FAKE_SERIAL),
+                    self.context,
+                )
+        mock_abort.assert_called_once_with(
+            grpc.StatusCode.FAILED_PRECONDITION, mock.ANY
+        )
+
+        self.server.StartEventCapture(
+            video_pb2.StartEventCaptureRequest(id=FAKE_SERIAL), self.context
+        )
+        tx_ec = self.mock_port_tx.event_capturer
+        rx_ec = self.mock_port_rx.event_capturer
+        tx_ec.pop_all_elements_as_result_object.return_value = (
+            types.SimpleNamespace(buffer=[self._make_event_packet(5)])
+        )
+        rx_ec.pop_all_elements_as_result_object.return_value = (
+            types.SimpleNamespace(
+                buffer=[self._make_event_packet(3), self._make_event_packet(11)]
+            )
+        )
+        tx_ec.stop.reset_mock()
+        rx_ec.stop.reset_mock()
+
+        with self.assertLogs(level="WARNING") as drain_logs:
+            drain_resp = self.server.DrainEventCapture(
+                video_pb2.DrainEventCaptureRequest(id=FAKE_SERIAL), self.context
+            )
+        # MagicMock capturers lack an int event count, so the uncapped
+        # fallback runs and must say so.
+        self.assertTrue(any("internals" in m for m in drain_logs.output))
+        self.assertEqual(drain_resp.summary.total_events, 3)
+        self.assertEqual(drain_resp.summary.hpd_events, 1)
+        self.assertEqual(drain_resp.summary.dp_msa_change_events, 1)
+        self.assertEqual(drain_resp.summary.dp_aux_events, 1)
+        # Drain must NOT stop capturers or clear _event_capture_active.
+        tx_ec.stop.assert_not_called()
+        rx_ec.stop.assert_not_called()
+        self.assertTrue(self.server._event_capture_active)
+
+        stop_resp = self.server.StopEventCapture(
+            video_pb2.StopEventCaptureRequest(
+                id=FAKE_SERIAL, generate_reports=False
+            ),
+            self.context,
+        )
+        self.assertEqual(stop_resp.summary.total_events, 3)
+        self.assertFalse(self.server._event_capture_active)
+
+    def test_ucd422_event_capture_filters_drain_and_stop(self) -> None:
+        """Verifies Ucd422Server HDMI event filters, drain, and stop."""
+        hdmi_server = ucd422.Ucd422Server()
+        hdmi_server.OpenVideoTester(
+            video_pb2.OpenVideoTesterRequest(id=FAKE_SERIAL), self.context
+        )
+        hdmi_server._port_rx = mock.MagicMock()
+        port_io = mock.MagicMock()
+        hdmi_server._port_rx._Port__io = port_io
+        ev_filter = mock.MagicMock()
+        hdmi_server._port_rx.event_capturer.event_filter.return_value = (
+            ev_filter
+        )
+
+        # When capture is inactive, DrainEventCapture aborts.
+        with mock.patch.object(
+            self.context,
+            "abort",
+            side_effect=grpc.RpcError("FAILED_PRECONDITION"),
+        ) as mock_abort:
+            with self.assertRaises(grpc.RpcError):
+                hdmi_server.DrainEventCapture(
+                    video_pb2.DrainEventCaptureRequest(id=FAKE_SERIAL),
+                    self.context,
+                )
+        mock_abort.assert_called_once_with(
+            grpc.StatusCode.FAILED_PRECONDITION, mock.ANY
+        )
+
+        # Default (no hdrx_config): HPD + I2C enabled, INFO + CEC disabled.
+        # Every SCDC/HDCP/InfoFrame type is selected so the masks are non-zero.
+        unitap_types = mock.patch.multiple(
+            ucd422.UniTAP,
+            EventI2CSCDC=["scdc"],
+            EventI2CHDCP=["hdcp"],
+            EventInfoFrame=["avi"],
+        )
+        with unitap_types:
+            hdmi_server.StartEventCapture(
+                video_pb2.StartEventCaptureRequest(id=FAKE_SERIAL),
+                self.context,
+            )
+        ev_filter.config_hpd_events.assert_called_with(True)
+        ev_filter.config_i2c_events.assert_called_with(
+            True, True, True, True, "scdc", "hdcp"
+        )
+        ev_filter.config_packets_events.assert_called_with(False, "avi")
+        ev_filter.config_cec_events.assert_called_with(False)
+        self.assertTrue(hdmi_server._event_capture_active)
+
+        # Explicit hdrx_config overrides defaults.
+        with unitap_types:
+            hdmi_server.StartEventCapture(
+                video_pb2.StartEventCaptureRequest(
+                    id=FAKE_SERIAL,
+                    hdrx_config=video_pb2.HdRxEventCaptureConfig(
+                        hpd_events=True,
+                        i2c_events=False,
+                        info_frame_events=True,
+                        cec_events=True,
+                    ),
+                ),
+                self.context,
+            )
+        ev_filter.config_i2c_events.assert_called_with(
+            False, False, False, False, "scdc", "hdcp"
+        )
+        ev_filter.config_packets_events.assert_called_with(True, "avi")
+        ev_filter.config_cec_events.assert_called_with(True)
+
+        # A restart that fails after stop() leaves capture marked inactive.
+        hdmi_server._port_rx.event_capturer.start.side_effect = RuntimeError(
+            "x"
+        )
+        with self.assertRaises(RuntimeError):
+            hdmi_server.StartEventCapture(
+                video_pb2.StartEventCaptureRequest(id=FAKE_SERIAL),
+                self.context,
+            )
+        self.assertFalse(hdmi_server._event_capture_active)
+        hdmi_server._port_rx.event_capturer.start.side_effect = None
+        hdmi_server.StartEventCapture(
+            video_pb2.StartEventCaptureRequest(id=FAKE_SERIAL), self.context
+        )
+
+        # DrainEventCapture & StopEventCapture with HTML report.
+        hdmi_ec = hdmi_server._port_rx.event_capturer
+
+        # Without reports, the summary is still returned and no HTML is made.
+        no_report_res = types.SimpleNamespace(
+            buffer=[self._make_event_packet(3)],
+            save_to_file_all_events=mock.Mock(),
+        )
+        hdmi_ec.pop_all_elements_as_result_object.return_value = no_report_res
+        no_report = hdmi_server.StopEventCapture(
+            video_pb2.StopEventCaptureRequest(id=FAKE_SERIAL), self.context
+        )
+        self.assertEqual(no_report.summary.total_events, 1)
+        self.assertEqual(no_report.hdrx_capture_html, b"")
+        no_report_res.save_to_file_all_events.assert_not_called()
+        hdmi_server._event_capture_active = True
+
+        def _write_hdmi_html(file_format, path: str) -> None:
+            del file_format
+            with open(path, "wb") as f_html:
+                f_html.write(b"<html>hdmi</html>")
+
+        hdmi_ec = hdmi_server._port_rx.event_capturer
+        hdmi_ec.pop_all_elements_as_result_object.return_value = (
+            types.SimpleNamespace(
+                buffer=[
+                    self._make_event_packet(3),
+                    self._make_event_packet(2),
+                ],
+                save_to_file_all_events=_write_hdmi_html,
+            )
+        )
+        drain_resp = hdmi_server.DrainEventCapture(
+            video_pb2.DrainEventCaptureRequest(id=FAKE_SERIAL), self.context
+        )
+        self.assertEqual(drain_resp.summary.hpd_events, 1)
+        self.assertEqual(drain_resp.summary.hdmi_i2c_events, 1)
+
+        hdmi_server._dev._TSIDevice__io.get_prepared_fw_info.return_value = (
+            "UCD-422|SN|1.0|FE|16"
+        )
+        with self.assertLogs(level="INFO") as stop_logs:
+            stop_resp = hdmi_server.StopEventCapture(
+                video_pb2.StopEventCaptureRequest(
+                    id=FAKE_SERIAL, generate_reports=True
+                ),
+                self.context,
+            )
+        self.assertEqual(stop_resp.hdrx_capture_html, b"<html>hdmi</html>")
+        self.assertEqual(stop_resp.summary.total_events, 2)
+        self.assertFalse(hdmi_server._event_capture_active)
+        self.assertTrue(
+            any("2 HDMI RX events" in msg for msg in stop_logs.output)
+        )
+        self.assertFalse(
+            any("<html>hdmi</html>" in msg for msg in stop_logs.output)
+        )
+
+    def test_drain_event_capture_bounded_snapshot_and_shared_capturer(
+        self,
+    ) -> None:
+        """Verifies bounded snapshot drain, cap warning, and dedupe."""
+        self._open_and_set_role()
+        self.server._event_capture_active = True
+
+        def _fake_evcap(ptypes, count=None):
+            # Models TSI_EVCAP_COUNT_R (0x366) and TSI_EVCAP_DATA_R (0x365).
+            pending = [bytes(self._make_event_packet(p).data) for p in ptypes]
+
+            def _get(reg, dtype, size=1):
+                if reg == 0x366:
+                    return (4, len(pending) if count is None else count)
+                self.assertEqual(reg, 0x365)
+                if dtype is None:
+                    return (len(pending[0]),)
+                data = pending.pop(0) if count is None else pending[0]
+                self.assertEqual(size, len(data))
+                # Real DeviceIO (TSIX) returns a raw c_ubyte array.
+                raw = (ctypes.c_ubyte * size).from_buffer_copy(data)
+                return (size, raw, size)
+
+            return _get
+
+        def _reads(capturer, reg):
+            return [
+                c for c in capturer.device.get.call_args_list if c[0][0] == reg
+            ]
+
+        # Shared underlying Capturer (as on real UCD-500): one count snapshot.
+        shared_capturer = mock.MagicMock()
+        shared_capturer.device.get.side_effect = _fake_evcap([3, 11, 5])
+        tx_ec = self.mock_port_tx.event_capturer
+        rx_ec = self.mock_port_rx.event_capturer
+        tx_ec._EventCapturer__capturer = shared_capturer
+        rx_ec._EventCapturer__capturer = shared_capturer
+        tx_ec.pop_all_elements_as_result_object.reset_mock()
+        rx_ec.pop_all_elements_as_result_object.reset_mock()
+
+        resp = self.server.DrainEventCapture(
+            video_pb2.DrainEventCaptureRequest(id=FAKE_SERIAL), self.context
+        )
+        self.assertEqual(resp.summary.total_events, 3)
+        self.assertEqual(resp.summary.hpd_events, 1)
+        self.assertEqual(len(_reads(shared_capturer, 0x366)), 1)
+        tx_ec.pop_all_elements_as_result_object.assert_not_called()
+        rx_ec.pop_all_elements_as_result_object.assert_not_called()
+
+        # Zero available events returns empty without reading event data.
+        shared_capturer.reset_mock()
+        shared_capturer.device.get.side_effect = _fake_evcap([])
+        empty_resp = self.server.DrainEventCapture(
+            video_pb2.DrainEventCaptureRequest(id=FAKE_SERIAL), self.context
+        )
+        self.assertEqual(empty_resp.summary.total_events, 0)
+        self.assertEqual(_reads(shared_capturer, 0x365), [])
+
+        # A data read that returns 0 bytes is not counted and stops the drain.
+        shared_capturer.reset_mock()
+        shared_capturer.device.get.side_effect = lambda reg, dtype, size=1: (
+            (4, 2)
+            if reg == 0x366
+            else (24,) if dtype is None else (0, (ctypes.c_ubyte * 24)())
+        )
+        zero_resp = self.server.DrainEventCapture(
+            video_pb2.DrainEventCaptureRequest(id=FAKE_SERIAL), self.context
+        )
+        self.assertEqual(zero_resp.summary.total_events, 0)
+        self.assertEqual(len(_reads(shared_capturer, 0x365)), 2)
+
+        def _evcap_reads(size_res, data_res):
+            return lambda reg, dtype, size=1: (
+                (4, 1)
+                if reg == 0x366
+                else size_res if dtype is None else data_res
+            )
+
+        # A short read keeps only the rc bytes actually read.
+        full = (ctypes.c_ubyte * 24).from_buffer_copy(
+            bytes(self._make_event_packet(3).data)
+        )
+        shared_capturer.device.get.side_effect = _evcap_reads(
+            (24,), (12, full, 24)
+        )
+        resp = self.server.DrainEventCapture(
+            video_pb2.DrainEventCaptureRequest(id=FAKE_SERIAL), self.context
+        )
+        self.assertEqual(resp.summary.total_events, 0)
+
+        # A 0 size peek stops without a payload read; a 1-byte payload comes
+        # back as an int and is not counted (shorter than a header).
+        shared_capturer.reset_mock()
+        shared_capturer.device.get.side_effect = _evcap_reads((0,), None)
+        resp = self.server.DrainEventCapture(
+            video_pb2.DrainEventCaptureRequest(id=FAKE_SERIAL), self.context
+        )
+        self.assertEqual(resp.summary.total_events, 0)
+        self.assertEqual(len(_reads(shared_capturer, 0x365)), 1)
+        shared_capturer.device.get.side_effect = _evcap_reads((1,), (1, 0xAB))
+        resp = self.server.DrainEventCapture(
+            video_pb2.DrainEventCaptureRequest(id=FAKE_SERIAL), self.context
+        )
+        self.assertEqual(resp.summary.total_events, 0)
+        drained = self.server._drain_event_capturers((rx_ec,))
+        self.assertEqual([e.data for e in drained], [b"\xab"])
+
+        # Negative TSI_RESULT codes (USB/TSI failure) raise instead of
+        # reporting a clean link or zero-filled packets.
+        for bad in (
+            lambda reg, dtype, size=1: (-31, 0),
+            _evcap_reads((-50,), None),
+            _evcap_reads((24,), (-50, (ctypes.c_ubyte * 24)(), 24)),
+        ):
+            shared_capturer.device.get.side_effect = bad
+            with self.assertRaises(RuntimeError):
+                self.server.DrainEventCapture(
+                    video_pb2.DrainEventCaptureRequest(id=FAKE_SERIAL),
+                    self.context,
+                )
+
+        # UCD-422 caps pending count > _MAX_DRAIN_EVENTS and logs a warning.
+        hdmi_server = ucd422.Ucd422Server()
+        hdmi_server.OpenVideoTester(
+            video_pb2.OpenVideoTesterRequest(id=FAKE_SERIAL), self.context
+        )
+        hdmi_server._port_rx = mock.MagicMock()
+        hdmi_server._event_capture_active = True
+        hdmi_capturer = mock.MagicMock()
+        cap_limit = ucd_server.UcdServer._MAX_DRAIN_EVENTS
+        hdmi_capturer.device.get.side_effect = _fake_evcap(
+            [2], count=cap_limit + 50
+        )
+        hdmi_ec = hdmi_server._port_rx.event_capturer
+        hdmi_ec._EventCapturer__capturer = hdmi_capturer
+        with self.assertLogs(level="WARNING") as warn_logs:
+            capped_resp = hdmi_server.DrainEventCapture(
+                video_pb2.DrainEventCaptureRequest(id=FAKE_SERIAL),
+                self.context,
+            )
+        self.assertEqual(capped_resp.summary.hdmi_i2c_events, cap_limit)
+        self.assertEqual(len(_reads(hdmi_capturer, 0x365)), 2 * cap_limit)
+        self.assertTrue(any("capped batch" in m for m in warn_logs.output))
+        hdmi_ec.pop_all_elements_as_result_object.assert_not_called()
+
+        # A rejected TSI_EVCAP_CTRL stop (dead tester, or a failed stop that
+        # keeps events streaming) raises before the unbounded UniTAP read.
+        for srv, ec, capturer in (
+            (self.server, rx_ec, shared_capturer),
+            (hdmi_server, hdmi_ec, hdmi_capturer),
+        ):
+            for rc in (-60, -31):
+                capturer.device.set.reset_mock()
+                capturer.device.set.return_value = rc
+                ec.pop_all_elements_as_result_object.reset_mock()
+                with self.assertRaises(RuntimeError):
+                    srv.StopEventCapture(
+                        video_pb2.StopEventCaptureRequest(id=FAKE_SERIAL),
+                        self.context,
+                    )
+                capturer.device.set.assert_called_once_with(0x367, 0)
+                ec.pop_all_elements_as_result_object.assert_not_called()
+
+        # After a good stop, the remaining events are read whole with checked
+        # reads: a USB failure before or mid-read raises instead of returning
+        # an empty or truncated summary, and the events land in the
+        # capturer's ResultEventObject (used for the HTML report).
+        packet = bytes(self._make_event_packet(3).data)
+
+        def _stopped_reads(count, fail_at):
+            reads = iter(range(1000))
+
+            def _get(reg, dtype, size=1):
+                del size
+                if reg == 0x366:
+                    return count
+                if dtype is None:
+                    return (-60,) if next(reads) == fail_at else (24,)
+                return (24, (ctypes.c_ubyte * 24).from_buffer_copy(packet), 24)
+
+            return _get
+
+        tx_ec._EventCapturer__capturer = shared_capturer
+        for srv, ecs, capturer in (
+            (self.server, (tx_ec, rx_ec), shared_capturer),
+            (hdmi_server, (hdmi_ec,), hdmi_capturer),
+        ):
+            capturer.device.set.return_value = 4
+            for count, fail_at in (((-60, 0), None), ((4, 2), 1)):
+                capturer.device.get.side_effect = _stopped_reads(count, fail_at)
+                with self.assertRaises(RuntimeError):
+                    srv.StopEventCapture(
+                        video_pb2.StopEventCaptureRequest(id=FAKE_SERIAL),
+                        self.context,
+                    )
+            for ec in ecs:
+                ec.capture_result = types.SimpleNamespace(buffer=[])
+                ec.pop_all_elements_as_result_object.reset_mock()
+            capturer.device.get.side_effect = _stopped_reads((4, 2), None)
+            capturer.device.set.reset_mock()
+            ok = srv.StopEventCapture(
+                video_pb2.StopEventCaptureRequest(id=FAKE_SERIAL), self.context
+            )
+            self.assertEqual(ok.summary.total_events, 2)
+            # A Capturer shared by TX and RX is stopped and read once, into
+            # the first.
+            capturer.device.set.assert_called_once_with(0x367, 0)
+            self.assertEqual(len(ecs[0].capture_result.buffer), 2)
+            for ec in ecs:
+                ec.pop_all_elements_as_result_object.assert_not_called()
+
+        # A failed HTML save must not leak its parsed events into the next
+        # report: each stop fills a fresh ResultEventObject that shares the
+        # capturer's fw_info dict, so the live FW version still lands.
+        save_fails = {"next": True}
+
+        class _FakeResultEventObject:
+            """Like ResultEventObject: parses once, clears only on success."""
+
+            def __init__(self, fw_info):
+                self.buffer = []
+                self.parsed = []
+                self.fw_info = fw_info
+
+            def save_to_file_all_events(self, file_format, path):
+                del file_format
+                if not self.parsed:
+                    self.parsed = list(self.buffer)
+                if save_fails["next"]:
+                    save_fails["next"] = False
+                    raise OSError("disk full")
+                version = self.fw_info["ucd_fw_version"]
+                with open(path, "wb") as f_html:
+                    f_html.write(f"{len(self.parsed)} {version}".encode())
+                self.parsed.clear()
+
+        fw_info = {"ucd_fw_version": "old"}
+        hdmi_ec._EventCapturer__fw_info = fw_info
+        hdmi_ec.capture_result = _FakeResultEventObject(fw_info)
+        hdmi_server._dev._TSIDevice__io.get_prepared_fw_info.return_value = (
+            "UCD-422|SN|2.0|FE|16"
+        )
+        report_req = video_pb2.StopEventCaptureRequest(
+            id=FAKE_SERIAL, generate_reports=True
+        )
+        hdmi_capturer.device.get.side_effect = _stopped_reads((4, 2), None)
+        with self.assertRaises(OSError):
+            hdmi_server.StopEventCapture(report_req, self.context)
+        hdmi_capturer.device.get.side_effect = _stopped_reads((4, 1), None)
+        report = hdmi_server.StopEventCapture(report_req, self.context)
+        self.assertEqual(report.summary.total_events, 1)
+        self.assertEqual(report.hdrx_capture_html, b"1 2.0")
+        self.assertEqual(hdmi_ec.capture_result.buffer, [])
+
+    def test_start_event_capture_verifies_tester_started(self) -> None:
+        """Verifies StartEventCapture raises if the tester did not start."""
+        self._open_and_set_role()
+        hdmi_server = ucd422.Ucd422Server()
+        hdmi_server.OpenVideoTester(
+            video_pb2.OpenVideoTesterRequest(id=FAKE_SERIAL), self.context
+        )
+        hdmi_server._port_rx = mock.MagicMock()
+        tx_ec = self.mock_port_tx.event_capturer
+        rx_ec = self.mock_port_rx.event_capturer
+        hdmi_ec = hdmi_server._port_rx.event_capturer
+
+        # A rejected UCD-500 link pattern select raises before start().
+        port_io = self.mock_port_rx._Port__io
+        port_io.set.side_effect = lambda reg, *args, **kwargs: (
+            -60 if reg == 0x50021034 else 0
+        )
+        with self.assertRaises(RuntimeError):
+            self.server.StartEventCapture(
+                video_pb2.StartEventCaptureRequest(
+                    id=FAKE_SERIAL,
+                    dprx_config=video_pb2.DpRxEventCaptureConfig(
+                        link_pattern_events=True
+                    ),
+                ),
+                self.context,
+            )
+        port_io.set.assert_any_call(
+            0x50021034, mock.ANY, mock.ANY, data_count=3
+        )
+        tx_ec.start.assert_not_called()
+        rx_ec.start.assert_not_called()
+        self.assertFalse(self.server._event_capture_active)
+        port_io.set.side_effect = None
+
+        # UniTAP's configure_capturer() drops its filter write results, so
+        # the same writes are repeated, checked, through each port's PortIO.
+        def _filter(items, control_ci):
+            ev_filter = mock.MagicMock()
+            ev_filter.additional_filter = [
+                types.SimpleNamespace(ci_control=ci, value=value)
+                for ci, value in items
+            ]
+            ev_filter._control_ci = control_ci
+            ev_filter.config = 0x5
+            return ev_filter
+
+        tx_filter = _filter([], 0x50022022)
+        rx_filter = _filter([(0x50021027, [1, 2])], 0x50021022)
+        for ec in (tx_ec, rx_ec):
+            ec.event_filter.side_effect = lambda cls: (
+                tx_filter if cls is UniTAP.EventFilterDpTx else rx_filter
+            )
+        hdmi_ec.event_filter.return_value = _filter(
+            [(0x50023021, [3, 4, 5]), (0x5002301E, 7)], 0x50023023
+        )
+        tx_io = self.mock_port_tx._Port__io
+        hdmi_io = mock.MagicMock()
+        hdmi_server._port_rx._Port__io = hdmi_io
+        unitap_types = mock.patch.multiple(
+            ucd422.UniTAP, EventI2CSCDC=[], EventI2CHDCP=[], EventInfoFrame=[]
+        )
+        req = video_pb2.StartEventCaptureRequest(id=FAKE_SERIAL)
+        for srv, ecs, ios, bad_ci, expected in (
+            (
+                self.server,
+                (tx_ec, rx_ec),
+                (tx_io, port_io),
+                (0x50022022, 0x50021027, 0x50021022),
+                (
+                    (tx_io, 0x50022022, 0x5, 1),
+                    (port_io, 0x50021027, [1, 2], 2),
+                    (port_io, 0x50021022, mock.ANY, 1),
+                ),
+            ),
+            (
+                hdmi_server,
+                (hdmi_ec,),
+                (hdmi_io,),
+                (0x50023021, 0x5002301E, 0x50023023),
+                (
+                    (hdmi_io, 0x50023021, [3, 4, 5], 3),
+                    (hdmi_io, 0x5002301E, 7, 1),
+                    (hdmi_io, 0x50023023, 0x5, 1),
+                ),
+            ),
+        ):
+            for ci in bad_ci:
+                for io in ios:
+                    io.set.side_effect = lambda reg, *args, bad=ci, **kw: (
+                        -33 if reg == bad else 0
+                    )
+                for ec in ecs:
+                    ec.start.reset_mock()
+                with unitap_types, self.assertRaises(RuntimeError):
+                    srv.StartEventCapture(req, self.context)
+                self.assertFalse(srv._event_capture_active)
+                for ec in ecs:
+                    ec.start.assert_not_called()
+            for io in ios:
+                io.set.side_effect = None
+                io.set.reset_mock()
+            with unitap_types:
+                srv.StartEventCapture(req, self.context)
+            self.assertTrue(srv._event_capture_active)
+            for io, ci, value, count in expected:
+                io.set.assert_any_call(
+                    ci, value, ctypes.c_uint32, data_count=count
+                )
+
+        # UniTAP's start() drops TSI errors, so TSI_EVCAP_CTRL (0x367) and
+        # TSI_CAP_CONFIG (0x302) are read back, once per shared Capturer.
+        shared_capturer = mock.MagicMock()
+        tx_ec._EventCapturer__capturer = shared_capturer
+        rx_ec._EventCapturer__capturer = shared_capturer
+        hdmi_capturer = mock.MagicMock()
+        hdmi_ec._EventCapturer__capturer = hdmi_capturer
+        running, event_on = (4, 1), (4, 1 << 5)
+        for srv, ecs, capturer in (
+            (self.server, (tx_ec, rx_ec), shared_capturer),
+            (hdmi_server, (hdmi_ec,), hdmi_capturer),
+        ):
+            for ctrl, config in (
+                ((-60, 1), event_on),
+                ((4, 0), event_on),
+                (running, (-60, 1 << 5)),
+                (running, (4, 0)),
+            ):
+                capturer.device.get.side_effect = (
+                    lambda reg, dtype, c=ctrl, g=config: (
+                        c if reg == 0x367 else g
+                    )
+                )
+                for ec in ecs:
+                    ec.stop.reset_mock()
+                with unitap_types, self.assertRaises(RuntimeError):
+                    srv.StartEventCapture(req, self.context)
+                self.assertFalse(srv._event_capture_active)
+                for ec in ecs:
+                    # The restart's stop() plus the best-effort cleanup stop.
+                    self.assertEqual(ec.stop.call_count, 2)
+            capturer.device.get.reset_mock()
+            # libTSI rejects TSI_W_CAP_COMMAND start (-39) for event-only
+            # capture, so UniTAP's CaptureStatus.Unknown must not fail it.
+            capturer.status = -1
+            capturer.device.get.side_effect = lambda reg, dtype: (
+                running if reg == 0x367 else event_on
+            )
+            with unitap_types:
+                srv.StartEventCapture(req, self.context)
+            self.assertTrue(srv._event_capture_active)
+            self.assertEqual(
+                [c.args[0] for c in capturer.device.get.call_args_list],
+                [0x367, 0x302],
+            )
+
+    def test_ucd500_event_capture_needs_role_and_stop_reads_all(self) -> None:
+        """Verifies role guards and that stop reads past the drain cap."""
+        # Start/Stop before SetRoleVideoTester raise instead of AttributeError.
+        no_role_server = ucd500.Ucd500Server()
+        no_role_server.OpenVideoTester(
+            video_pb2.OpenVideoTesterRequest(id=FAKE_SERIAL), self.context
+        )
+        no_role_server._event_capture_active = True
+        for rpc, req in (
+            (
+                no_role_server.StartEventCapture,
+                video_pb2.StartEventCaptureRequest(id=FAKE_SERIAL),
+            ),
+            (
+                no_role_server.StopEventCapture,
+                video_pb2.StopEventCaptureRequest(id=FAKE_SERIAL),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "select a role"):
+                rpc(req, self.context)
+        self.assertFalse(no_role_server._event_capture_active)
+
+        # With a 1-event drain cap and 2 pending events, a drain reads 1
+        # but StopEventCapture reads all of them.
+        self._open_and_set_role()
+        packet = bytes(self._make_event_packet(3).data)
+        shared_capturer = mock.MagicMock()
+        shared_capturer.device.set.return_value = 0
+        shared_capturer.device.get.side_effect = lambda reg, dtype, size=1: (
+            (4, 2)
+            if reg == 0x366
+            else (
+                (len(packet),)
+                if dtype is None
+                else (
+                    size,
+                    (ctypes.c_ubyte * size).from_buffer_copy(packet),
+                    size,
+                )
+            )
+        )
+        for ec in (
+            self.mock_port_tx.event_capturer,
+            self.mock_port_rx.event_capturer,
+        ):
+            ec._EventCapturer__capturer = shared_capturer
+            ec.capture_result = types.SimpleNamespace(buffer=[])
+        self.server._event_capture_active = True
+        with mock.patch.object(ucd_server.UcdServer, "_MAX_DRAIN_EVENTS", 1):
+            with self.assertLogs(level="WARNING") as drain_logs:
+                drained = self.server.DrainEventCapture(
+                    video_pb2.DrainEventCaptureRequest(id=FAKE_SERIAL),
+                    self.context,
+                )
+            self.assertEqual(drained.summary.total_events, 1)
+            self.assertTrue(any("capped batch" in m for m in drain_logs.output))
+            with self.assertLogs(level="INFO") as stop_logs:
+                stopped = self.server.StopEventCapture(
+                    video_pb2.StopEventCaptureRequest(id=FAKE_SERIAL),
+                    self.context,
+                )
+        self.assertEqual(stopped.summary.total_events, 2)
+        self.assertFalse(any("capped batch" in m for m in stop_logs.output))
+
+    def test_capture_frame_crcs_chunking_cleanup_and_guards(self) -> None:
+        """Verifies 240-frame CRC chunking, MST stream select, and cleanup."""
+        self._open_and_set_role()
+        dp_status = self.mock_role.pdcrx.dp_alt_mode.status.dut_dp_alt_mode
+        dp_status.dut_connection = "Connected"
+        caps = self.mock_port_rx.link.capabilities.link_caps_status.return_value
+        caps.mst = True
+        caps.mst_sink_count = 2
+
+        port_io = self.mock_port_rx._Port__io
+
+        def _fake_get(reg, dtype, count=1):
+            del dtype
+            if reg in (0x2CD, 0x2B0, 0x50021048):
+                return _ucd500_rx_reply(reg, streams=2)
+            self.assertEqual(reg, 0x10380)
+            frames = count // 3
+            raw = []
+            for idx in range(frames):
+                raw.extend([idx & 0xFFFF, (idx + 1) & 0xFFFF, 0xAAAA])
+            return (frames * 6, raw, count)
+
+        port_io.get.side_effect = _fake_get
+
+        with self.assertLogs(level="INFO") as crc_logs:
+            resp = self.server.CaptureFrameCrcs(
+                video_pb2.CaptureFrameCrcsRequest(
+                    id=FAKE_SERIAL, id_stream=1, frame_count=600
+                ),
+                self.context,
+            )
+        self.assertEqual(len(resp.crcs), 600)
+        self.assertEqual(list(resp.batch_start_indices), [0, 240, 480])
+        self.assertEqual(resp.crcs[0].r, 0)
+        self.assertEqual(resp.crcs[0].g, 1)
+        self.assertEqual(resp.crcs[0].b, 0xAAAA)
+        # Concise count log only; must not dump CRC proto payload to INFO logs.
+        self.assertTrue(
+            any("600 frames in 3 batches" in m for m in crc_logs.output)
+        )
+        self.assertFalse(any("43690" in m for m in crc_logs.output))
+        # Verify 600 frames chunked into 240 + 240 + 120 after 0x2CD DSC check.
+        crc_reads = [
+            c for c in port_io.get.call_args_list if c.args[0] == 0x10380
+        ]
+        self.assertEqual(
+            [c.args[2] // 3 for c in crc_reads],
+            [240, 240, 120],
+        )
+        # Verify MST stream select and TSI_W_CAP_COMMAND=2 STOP.
+        self.assertEqual(
+            port_io.set.call_args_list,
+            [
+                mock.call(0x2C3, 1, mock.ANY),
+                mock.call(0x301, 2),
+            ],
+        )
+
+        # Verify cleanup still runs when CRC read raises mid-capture.
+        port_io.set.reset_mock()
+
+        def _fake_get_err(reg, dtype, count=1):
+            del dtype, count
+            if reg in (0x2CD, 0x2B0, 0x50021048):
+                return _ucd500_rx_reply(reg, streams=2)
+            raise RuntimeError("USB timeout")
+
+        port_io.get.side_effect = _fake_get_err
+        with self.assertRaises(RuntimeError):
+            self.server.CaptureFrameCrcs(
+                video_pb2.CaptureFrameCrcsRequest(
+                    id=FAKE_SERIAL, id_stream=0, frame_count=10
+                ),
+                self.context,
+            )
+        self.assertEqual(
+            port_io.set.call_args_list,
+            [
+                mock.call(0x2C3, 0, mock.ANY),
+                mock.call(0x301, 2),
+            ],
+        )
+
+        self.context.abort.side_effect = grpc.RpcError("aborted")
+
+        # UCD-422 unlatched HDMI timing fast-fails with FAILED_PRECONDITION
+        # and never re-pulses HPD (a passive CRC capture must not hotplug).
+        hdmi_server = ucd422.Ucd422Server()
+        hdmi_server.OpenVideoTester(
+            video_pb2.OpenVideoTesterRequest(id=FAKE_SERIAL), self.context
+        )
+        hdmi_server._port_rx = mock.MagicMock()
+        hdmi_server._port_rx.link.status.hpd_status = True
+        hdmi_server._port_rx.link.status.channel_lock = [True] * 3 + [False]
+        hdmi_server._hpd_asserted_at = time.monotonic() - 10
+        hdmi_port_io = mock.MagicMock()
+        hdmi_port_io.get.return_value = (13, [0] * 13, 3)
+        hdmi_server._port_rx._Port__io = hdmi_port_io
+        with mock.patch("ucd.ucd422.time.sleep"):
+            with self.assertRaises(grpc.RpcError):
+                hdmi_server.CaptureFrameCrcs(
+                    video_pb2.CaptureFrameCrcsRequest(
+                        id=FAKE_SERIAL, id_stream=0, frame_count=60
+                    ),
+                    self.context,
+                )
+        hdmi_server._port_rx.link.status.set_assert_state.assert_not_called()
+
+        # Calling CaptureFrameCrcs before SetRoleVideoTester (_port_rx is None)
+        # must abort with FAILED_PRECONDITION rather than AttributeError.
+        for cls in (ucd500.Ucd500Server, ucd422.Ucd422Server):
+            no_role_server = cls()
+            no_role_server.OpenVideoTester(
+                video_pb2.OpenVideoTesterRequest(id=FAKE_SERIAL), self.context
+            )
+            self.context.abort.reset_mock()
+            with self.assertRaises(grpc.RpcError):
+                no_role_server.CaptureFrameCrcs(
+                    video_pb2.CaptureFrameCrcsRequest(
+                        id=FAKE_SERIAL, id_stream=0, frame_count=10
+                    ),
+                    self.context,
+                )
+            self.context.abort.assert_called_once_with(
+                grpc.StatusCode.FAILED_PRECONDITION, mock.ANY
+            )
+
+    def test_ucd500_capture_frame_crcs_rejects_active_dsc(self) -> None:
+        """Verifies Ucd500Server aborts CaptureFrameCrcs when DSC is active."""
+        self._open_and_set_role()
+        dp_status = self.mock_role.pdcrx.dp_alt_mode.status.dut_dp_alt_mode
+        dp_status.dut_connection = "Connected"
+        caps = self.mock_port_rx.link.capabilities.link_caps_status.return_value
+        caps.mst = False
+
+        port_io = self.mock_port_rx._Port__io
+
+        def _fake_get(reg, dtype, count=1):
+            del dtype, count
+            if reg == 0x2CD:
+                return (4, 0x57)  # bit 1 == 1 => DSC active
+            # Link, MSA and CRC reads succeed, so only the DSC guard aborts.
+            return _ucd500_rx_reply(reg) or (6, [1, 2, 3], 3)
+
+        port_io.get.side_effect = _fake_get
+        self.context.abort.side_effect = grpc.RpcError("FAILED_PRECONDITION")
+
+        with self.assertRaises(grpc.RpcError):
+            self.server.CaptureFrameCrcs(
+                video_pb2.CaptureFrameCrcsRequest(
+                    id=FAKE_SERIAL, id_stream=0, frame_count=60
+                ),
+                self.context,
+            )
+
+        self.context.abort.assert_called_once()
+        self.assertEqual(
+            self.context.abort.call_args.args[0],
+            grpc.StatusCode.FAILED_PRECONDITION,
+        )
+        self.assertIn("DSC", self.context.abort.call_args.args[1])
+        # Only the DSC status is read; no link (0x2B0) or CRC (0x10380) read.
+        self.assertEqual(
+            [call.args[0] for call in port_io.get.call_args_list], [0x2CD]
+        )
+
+    def test_capture_frame_crcs_error_paths(self) -> None:
+        """Verifies CaptureFrameCrcs status codes, TSI errors, short reads."""
+        self._open_and_set_role()
+        dp_status = self.mock_role.pdcrx.dp_alt_mode.status.dut_dp_alt_mode
+        dp_status.dut_connection = "Connected"
+        caps = self.mock_port_rx.link.capabilities.link_caps_status.return_value
+        caps.mst = False  # One active stream.
+        port_io = self.mock_port_rx._Port__io
+        port_io.set.return_value = 0
+        self.context.abort.side_effect = grpc.RpcError("aborted")
+
+        def _capture(
+            crc_res=(6, [1, 2, 3], 3),
+            dsc_res=(4, 0x55),
+            link_res=_ucd500_rx_reply(0x2B0),
+            msa_res=_ucd500_rx_reply(0x50021048),
+            **kwargs,
+        ):
+            replies = {0x2CD: dsc_res, 0x2B0: link_res, 0x50021048: msa_res}
+            port_io.get.reset_mock()
+            port_io.get.side_effect = lambda reg, dtype, count=1: (
+                replies.get(reg, crc_res)
+            )
+            self.context.abort.reset_mock()
+            req = {"id": FAKE_SERIAL, "id_stream": 0, "frame_count": 1}
+            req.update(kwargs)
+            return self.server.CaptureFrameCrcs(
+                video_pb2.CaptureFrameCrcsRequest(**req), self.context
+            )
+
+        def _abort_code(**kwargs):
+            with self.assertRaises(grpc.RpcError):
+                _capture(**kwargs)
+            return self.context.abort.call_args.args[0]
+
+        invalid = grpc.StatusCode.INVALID_ARGUMENT
+        precondition = grpc.StatusCode.FAILED_PRECONDITION
+        self.assertEqual(_abort_code(frame_count=0), invalid)
+        self.assertEqual(_abort_code(frame_count=3601), invalid)
+        self.assertEqual(_abort_code(id_stream=-1), invalid)
+        self.assertEqual(_abort_code(id_stream=1), invalid)
+
+        dp_status.dut_connection = "No connection"  # Zero active streams.
+        self.assertEqual(_abort_code(), precondition)
+        dp_status.dut_connection = "Connected"
+
+        # TSI device errors are infra failures (UNKNOWN), not an inactive DUT
+        # stream, even when UniTAP's status wrappers report no connection.
+        dp_status.dut_connection = "No connection"
+        with self.assertRaises(RuntimeError):
+            _capture(dsc_res=(-60, 0))
+        self.context.abort.assert_not_called()
+        dp_status.dut_connection = "Connected"
+
+        # ...and must not read CRCs or skip the DSC hang guard.
+        with self.assertRaises(RuntimeError):
+            _capture(dsc_res=(-33, 0))
+        self.context.abort.assert_not_called()
+        self.assertNotIn(
+            0x10380, [c.args[0] for c in port_io.get.call_args_list]
+        )
+
+        # No trained DP link or no active MSA on the stream (link down,
+        # display off, unallocated MST stream) aborts before stream select
+        # and CRC reads, which would block until timeout.
+        port_io.set.reset_mock()
+        for no_video in (
+            {"link_res": _ucd500_rx_reply(0x2B0, ila=False)},
+            {"msa_res": _ucd500_rx_reply(0x50021048, streams=0)},
+            {"msa_res": _ucd500_rx_reply(0x50021048, h_active=0)},
+            {"msa_res": _ucd500_rx_reply(0x50021048, v_active=0)},
+        ):
+            self.assertEqual(_abort_code(**no_video), precondition)
+            self.assertNotIn(
+                0x10380, [c.args[0] for c in port_io.get.call_args_list]
+            )
+        caps.mst, caps.mst_sink_count = True, 2
+        self.assertEqual(_abort_code(id_stream=1), precondition)
+        # rc (one 64-byte DpMsa) bounds the streams, not the buffer contents.
+        two_msa = _ucd500_rx_reply(0x50021048, streams=2)[1]
+        self.assertEqual(
+            _abort_code(id_stream=1, msa_res=(64, two_msa, 32)), precondition
+        )
+        caps.mst = False
+        port_io.set.assert_not_called()
+
+        # Link and MSA TSI errors are infra failures, not an inactive stream.
+        for tsi_error in (
+            {"link_res": (-60, 0)},
+            {"msa_res": (-60, [0] * 128, -30)},
+        ):
+            with self.assertRaises(RuntimeError):
+                _capture(**tsi_error)
+            self.context.abort.assert_not_called()
+            self.assertNotIn(
+                0x10380, [c.args[0] for c in port_io.get.call_args_list]
+            )
+
+        # A failed stream select raises before any CRC read.
+        port_io.set.return_value = -60
+        port_io.set.reset_mock()
+        with self.assertRaises(RuntimeError):
+            _capture()
+        self.context.abort.assert_not_called()
+        self.assertNotIn(
+            0x10380, [c.args[0] for c in port_io.get.call_args_list]
+        )
+        port_io.set.assert_called_once_with(0x2C3, 0, mock.ANY)
+        port_io.set.return_value = 0
+
+        # Bad CRC reads raise instead of returning partial or empty data.
+        for bad_res in (
+            None,
+            (6,),
+            (-5, [0, 0, 0]),
+            ("6", [1, 2, 3]),
+            # Real PortIO.get pads raw to 3 * batch; rc counts bytes read.
+            (0, [0, 0, 0], 0),
+            (4, [1, 2, 3], 2),
+        ):
+            with self.assertRaises(RuntimeError):
+                _capture(crc_res=bad_res)
+
+        # Short FIFO reads continue and record where each batch starts.
+        reads = iter([(12, [1, 2, 3] * 2 + [0] * 9, 6), (18, [4, 5, 6] * 3, 9)])
+        port_io.get.reset_mock()
+        port_io.get.side_effect = lambda reg, dtype, count=1: (
+            _ucd500_rx_reply(reg) or next(reads)
+        )
+        resp = self.server.CaptureFrameCrcs(
+            video_pb2.CaptureFrameCrcsRequest(
+                id=FAKE_SERIAL, id_stream=0, frame_count=5
+            ),
+            self.context,
+        )
+        self.assertEqual([c.r for c in resp.crcs], [1, 1, 4, 4, 4])
+        self.assertEqual(list(resp.batch_start_indices), [0, 2])
+        # The DSC status (0x2CD) is read once per CaptureFrameCrcs.
+        self.assertEqual(
+            [c.args[0] for c in port_io.get.call_args_list].count(0x2CD), 1
+        )
+
+        # A canceled client stops the capture after the current batch.
+        self.context.is_active.side_effect = [True, False]
+        with self.assertRaises(RuntimeError):
+            _capture(crc_res=(1440, [0] * 720, 720), frame_count=480)
+        self.assertEqual(
+            [c.args[0] for c in port_io.get.call_args_list].count(0x10380), 1
+        )
+        self.context.is_active.side_effect = None
+
+        # UCD-422 reads CRCs once HDMI timing is latched.
+        hdmi_server = ucd422.Ucd422Server()
+        hdmi_server.OpenVideoTester(
+            video_pb2.OpenVideoTesterRequest(id=FAKE_SERIAL), self.context
+        )
+        hdmi_server._port_rx = mock.MagicMock()
+        hdmi_server._port_rx.link.status.hpd_status = True
+        hdmi_port_io = mock.MagicMock()
+        hdmi_port_io.get.side_effect = lambda reg, dtype, count=1: (
+            (52, [2200, 1125, 1920, 1080] + [0] * 9, 13)
+            if reg == hdmi_server._TSI_HDRX_VIDEO_MODE_R
+            else (6, [7, 8, 9], 3)
+        )
+        hdmi_server._port_rx._Port__io = hdmi_port_io
+        hdmi_resp = hdmi_server.CaptureFrameCrcs(
+            video_pb2.CaptureFrameCrcsRequest(
+                id=FAKE_SERIAL, id_stream=0, frame_count=1
+            ),
+            self.context,
+        )
+        self.assertEqual(
+            (hdmi_resp.crcs[0].r, hdmi_resp.crcs[0].g, hdmi_resp.crcs[0].b),
+            (7, 8, 9),
+        )
+        # HDMI timing (0x817) is read once per CaptureFrameCrcs.
+        self.assertEqual(
+            [c.args[0] for c in hdmi_port_io.get.call_args_list].count(
+                hdmi_server._TSI_HDRX_VIDEO_MODE_R
+            ),
+            1,
+        )
+
+        # A UCD-422 TSI read failure is an infra error, not inactive video,
+        # even though UniTAP's hpd_status then reads as False.
+        hdmi_server._port_rx.link.status.hpd_status = False
+        hdmi_port_io.get.reset_mock()
+        hdmi_port_io.get.side_effect = lambda reg, dtype, count=1: (
+            -60,
+            [0] * 13,
+            13,
+        )
+        self.context.abort.reset_mock()
+        with mock.patch("ucd.ucd422.time.sleep"):
+            with self.assertRaises(RuntimeError):
+                hdmi_server.CaptureFrameCrcs(
+                    video_pb2.CaptureFrameCrcsRequest(
+                        id=FAKE_SERIAL, id_stream=0, frame_count=1
+                    ),
+                    self.context,
+                )
+        self.context.abort.assert_not_called()
+        self.assertNotIn(
+            0x10380, [c.args[0] for c in hdmi_port_io.get.call_args_list]
+        )
+
+        # Unlatched timing is re-read after a wait; a TSI failure on that
+        # re-read is also an infra error, not FAILED_PRECONDITION.
+        hdmi_server._port_rx.link.status.hpd_status = True
+        mode_reads = iter([(52, [0] * 13, 13), (-60, [0] * 13, 13)])
+        hdmi_port_io.get.reset_mock()
+        hdmi_port_io.get.side_effect = lambda reg, dtype, count=1: next(
+            mode_reads
+        )
+        self.context.abort.reset_mock()
+        with mock.patch("ucd.ucd422.time.sleep") as mock_sleep:
+            with self.assertRaises(RuntimeError):
+                hdmi_server.CaptureFrameCrcs(
+                    video_pb2.CaptureFrameCrcsRequest(
+                        id=FAKE_SERIAL, id_stream=0, frame_count=1
+                    ),
+                    self.context,
+                )
+        mock_sleep.assert_called_once()
+        self.context.abort.assert_not_called()
+        self.assertEqual(hdmi_port_io.get.call_count, 2)
 
 
 if __name__ == "__main__":

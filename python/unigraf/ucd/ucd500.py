@@ -9,6 +9,7 @@ to discover, open, close, and configure Unigraf UCD-500 series video testers
 using the UniTAP library.
 """
 
+import ctypes
 import logging
 import time
 
@@ -16,6 +17,7 @@ import time
 from chromiumos.test.lab.api.passport import (
     video_tester_service_pb2 as video_pb2,
 )
+import grpc
 from ucd import server
 import UniTAP
 
@@ -37,6 +39,24 @@ class Ucd500Server(server.UcdServer):
     _MIN_CAPTURE_MEMORY_KIB = 16 * 1024 * 1024
     _COMPLIANCE_HPD_LINK_TIMEOUT_SEC = 5.0
     _COMPLIANCE_HPD_POLL_INTERVAL_SEC = 0.1
+    _TSI_DPRX_DSC_STATUS_R = 0x2CD
+    _TSI_DPRX_DSC_ACTIVE_BIT = 1 << 1
+    _TSI_DPRX_STREAM_SELECT = 0x2C3
+    _TSI_DPRX_LINK_STATUS_FLAGS_R = 0x2B0
+    _TSI_DPRX_LINK_ILA_BIT = 1 << 16
+    _TSI_DPRX_MSA_INFO_R = 0x50021048
+    # UniTAP's DpMsa is 64 bytes (32 uint16); h/v_active are words 6 and 7.
+    _DP_MSA_WORDS = 32
+    _DP_MSA_MAX_STREAMS = 4
+    _TSI_DPRX_LINK_LOG_SEL = 0x50021034
+    _TSI_DPRX_LOG_CTRL_MSA_CHANGE = 1 << 3
+    _TSI_DPRX_LOG_CTRL_VBID_CHANGE = 1 << 4
+    _TSI_DPRX_LOG_CTRL_LINK_PAT = 1 << 5
+    _TSI_DPRX_LOG_CTRL_VBID_HW = 1 << 6
+    _TSI_DPRX_LOG_CTRL_MSA_HW = 1 << 7
+    # TPS1-4 Begin/End (word0 bits 0-7) + Idle/Active/Sleep/Standby Begin/End
+    # (word1 bits 0-7).
+    _LINK_PAT_TRAINING_LOSS_MASK = [0x000000FF, 0x000000FF, 0x00000000]
 
     @log_functionality.logger
     def __init__(self):
@@ -359,6 +379,10 @@ class Ucd500Server(server.UcdServer):
     def StartEventCapture(self, request, context):
         """Starts the event capture with the specified filters."""
         self._check_serial_active(request.id)
+        if self._port_tx is None or self._port_rx is None:
+            raise RuntimeError(
+                "DP ports are not initialized; select a role first."
+            )
 
         event_config_tx = self._port_tx.event_capturer.event_filter(
             UniTAP.EventFilterDpTx
@@ -369,29 +393,137 @@ class Ucd500Server(server.UcdServer):
 
         event_config_rx.config_hpd_events(request.dprx_config.hpd_events)
         event_config_rx.config_aux_events(request.dprx_config.aux_events)
-        event_config_rx.config_sdp_events(request.dprx_config.sdp_events)
-        event_config_rx.config_link_pattern_events(
-            request.dprx_config.link_pattern_events
+        # Without explicit types UniTAP writes an all-zero SDP select mask, so
+        # the tester logs no SDPs.
+        event_config_rx.config_sdp_events(
+            request.dprx_config.sdp_events, *UniTAP.EventSDP
         )
-        event_config_rx.config_vb_id_events(request.dprx_config.vb_id_events)
-        event_config_rx.config_msa_events(request.dprx_config.msa_events)
         event_config_rx.config_aux_bw_events(request.dprx_config.aux_bw_events)
+
+        # Use firmware change bits (MSA_CHANGE / VBID_CHANGE) rather than empty
+        # HW sub-masks (MSA_HW / VBID_HW); never enable AnyVBlank.
+        cfg = (
+            event_config_rx.config
+            if isinstance(event_config_rx.config, int)
+            else 0
+        )
+        cfg &= ~(
+            self._TSI_DPRX_LOG_CTRL_MSA_HW | self._TSI_DPRX_LOG_CTRL_VBID_HW
+        )
+        if request.dprx_config.msa_events:
+            cfg |= self._TSI_DPRX_LOG_CTRL_MSA_CHANGE
+        else:
+            cfg &= ~self._TSI_DPRX_LOG_CTRL_MSA_CHANGE
+        if request.dprx_config.vb_id_events:
+            cfg |= self._TSI_DPRX_LOG_CTRL_VBID_CHANGE
+        else:
+            cfg &= ~self._TSI_DPRX_LOG_CTRL_VBID_CHANGE
+
+        # Workaround for b/593489759: UniTAP AdditionalLinkPatternEventFilter
+        # sets ci_control = TSI_DPRX_LOG_CTRL_VALUE_LINK_PAT (0x20) instead of
+        # TSI_DPRX_LINK_LOG_SEL (0x50021034).
+        patched_link_pat_filter = False
+        additional_filters = getattr(event_config_rx, "additional_filter", None)
+        if isinstance(additional_filters, list):
+            for item in additional_filters:
+                if (
+                    getattr(item, "ci_control", None)
+                    == self._TSI_DPRX_LOG_CTRL_LINK_PAT
+                    or getattr(item, "ci_control", None)
+                    == self._TSI_DPRX_LINK_LOG_SEL
+                ):
+                    item.ci_control = self._TSI_DPRX_LINK_LOG_SEL
+                    item.value = (
+                        list(self._LINK_PAT_TRAINING_LOSS_MASK)
+                        if request.dprx_config.link_pattern_events
+                        else [0, 0, 0]
+                    )
+                    patched_link_pat_filter = True
+
+        if request.dprx_config.link_pattern_events:
+            cfg |= self._TSI_DPRX_LOG_CTRL_LINK_PAT
+        else:
+            cfg &= ~self._TSI_DPRX_LOG_CTRL_LINK_PAT
+        event_config_rx.config = cfg
 
         event_config_tx.config_hpd_events(request.dptx_config.hpd_events)
         event_config_tx.config_aux_events(request.dptx_config.aux_events)
 
-        # Stop any capture in case they are still running.
+        # Stop any capture in case they are still running; stay inactive until
+        # start() succeeds, so a failed restart is visible.
+        self._event_capture_active = False
         self._port_tx.event_capturer.stop()
         self._port_rx.event_capturer.stop()
 
-        self._port_tx.event_capturer.configure_capturer(event_config_tx)
-        self._port_rx.event_capturer.configure_capturer(event_config_rx)
+        self._configure_event_capturer_checked(
+            self._port_tx.event_capturer,
+            event_config_tx,
+            self._get_port_io(self._port_tx),
+        )
+        self._configure_event_capturer_checked(
+            self._port_rx.event_capturer,
+            event_config_rx,
+            self._get_rx_port_io(),
+        )
+
+        if (
+            request.dprx_config.link_pattern_events
+            and not patched_link_pat_filter
+        ):
+            port_io = self._get_rx_port_io()
+            if port_io is not None:
+                rc = port_io.set(
+                    self._TSI_DPRX_LINK_LOG_SEL,
+                    list(self._LINK_PAT_TRAINING_LOSS_MASK),
+                    ctypes.c_uint32,
+                    data_count=len(self._LINK_PAT_TRAINING_LOSS_MASK),
+                )
+                if self._is_tsi_error(rc):
+                    raise RuntimeError(
+                        f"TSI_DPRX_LINK_LOG_SEL write failed ({rc})"
+                    )
 
         self._port_tx.event_capturer.start()
-        self._port_rx.event_capturer.start()
+        try:
+            self._port_rx.event_capturer.start()
+        except Exception:
+            try:
+                self._port_tx.event_capturer.stop()
+            except Exception as e:  # pylint: disable=broad-except
+                logging.warning("Failed to stop DP TX event capture: %s", e)
+            raise
+        self._verify_event_capture_started(
+            (self._port_tx.event_capturer, self._port_rx.event_capturer)
+        )
         self._event_capture_active = True
 
         return video_pb2.StartEventCaptureResponse()
+
+    @server.synchronized
+    @log_functionality.logger
+    def DrainEventCapture(self, request, context):
+        """Drains a bounded snapshot of buffered events without stopping.
+
+        Reads at most 4,096 events per call (TX and RX share one Capturer);
+        the rest stay in the tester buffer for the next drain or
+        StopEventCapture. Aborts with FAILED_PRECONDITION if capture is not
+        active or no role is set.
+        """
+        self._check_serial_active(request.id)
+        if (
+            not self._event_capture_active
+            or self._port_tx is None
+            or self._port_rx is None
+        ):
+            msg = "Event capture is not active"
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, msg)
+            raise RuntimeError(msg)
+        events = self._drain_event_capturers(
+            (self._port_tx.event_capturer, self._port_rx.event_capturer)
+        )
+        return video_pb2.DrainEventCaptureResponse(
+            summary=self._summarize_events(events)
+        )
 
     @server.synchronized
     def StopEventCapture(self, request, context):
@@ -400,15 +532,15 @@ class Ucd500Server(server.UcdServer):
         logging.info("Running StopEventCapture")
 
         self._event_capture_active = False
-        self._port_tx.event_capturer.stop()
-        self._port_rx.event_capturer.stop()
-
-        capture_result_tx = (
-            self._port_tx.event_capturer.pop_all_elements_as_result_object()
+        if self._port_tx is None or self._port_rx is None:
+            raise RuntimeError(
+                "DP ports are not initialized; select a role first."
+            )
+        results = self._stop_and_pop_event_results(
+            (self._port_tx.event_capturer, self._port_rx.event_capturer)
         )
-        capture_result_rx = (
-            self._port_rx.event_capturer.pop_all_elements_as_result_object()
-        )
+        capture_result_tx = results[0]
+        capture_result_rx = results[1]
 
         logging.info(
             "StopEventCapture results are %d %d",
@@ -416,9 +548,13 @@ class Ucd500Server(server.UcdServer):
             len(capture_result_rx.buffer),
         )
 
+        summary = self._summarize_events(
+            list(capture_result_tx.buffer) + list(capture_result_rx.buffer)
+        )
+
         # Generate reports only if requested.
         if not request.generate_reports:
-            return video_pb2.StopEventCaptureResponse()
+            return video_pb2.StopEventCaptureResponse(summary=summary)
 
         fw_parts = self._get_fw_info().split("|")
         if len(fw_parts) >= 3:
@@ -444,7 +580,70 @@ class Ucd500Server(server.UcdServer):
         return video_pb2.StopEventCaptureResponse(
             dptx_capture_html=dptx_html,
             dprx_capture_html=dprx_html,
+            summary=summary,
         )
+
+    def _check_crc_rx_health(self, port_io) -> int:
+        """Reads TSI_DPRX_DSC_STATUS_R, raising on errors; returns it."""
+        # PortIO.get/set return negative TSI_RESULT codes instead of raising.
+        rc, dsc_status = port_io.get(
+            self._TSI_DPRX_DSC_STATUS_R, ctypes.c_uint32
+        )[:2]
+        if rc < 0:
+            raise RuntimeError(f"TSI_DPRX_DSC_STATUS_R read failed ({rc})")
+        return dsc_status
+
+    def _prepare_crc_stream(
+        self, stream_id: int, port_io, rx_health: int | None = None
+    ) -> None:
+        """Checks DSC, DP link and MSA, then selects the DP RX stream.
+
+        rx_health is the TSI_DPRX_DSC_STATUS_R value _check_crc_rx_health()
+        returned. Raises ValueError if DSC is active, the link is not trained
+        (ILA) or stream_id has no active MSA, since TSI_VIDCAP_SIGNAL_CRC_R
+        then blocks until timeout. Raises RuntimeError on TSI errors.
+        """
+        # TODO(b/594332091): Remove once UCD-500 firmware/libTSI fixes
+        # TSI_VIDCAP_SIGNAL_CRC_R (0x10380) hanging under DSC.
+        if (rx_health or 0) & self._TSI_DPRX_DSC_ACTIVE_BIT:
+            raise ValueError(
+                "DSC is active on DP RX; TSI_VIDCAP_SIGNAL_CRC_R hangs under"
+                " DSC on UCD-500 (disable DSC via"
+                " SetLinkVideoTester(dsc=False) first)"
+            )
+        res = port_io.get(self._TSI_DPRX_LINK_STATUS_FLAGS_R, ctypes.c_uint32)
+        if not self._is_tsi_reply(res) or res[0] < 0:
+            raise RuntimeError(
+                f"TSI_DPRX_LINK_STATUS_FLAGS_R read failed: {res!r}"
+            )
+        if not res[1] & self._TSI_DPRX_LINK_ILA_BIT:
+            raise ValueError("DP RX link is not trained (ILA not set)")
+        res = port_io.get(
+            self._TSI_DPRX_MSA_INFO_R,
+            ctypes.c_uint16,
+            self._DP_MSA_WORDS * self._DP_MSA_MAX_STREAMS,
+        )
+        if not self._is_tsi_reply(res) or res[0] < 0:
+            raise RuntimeError(f"TSI_DPRX_MSA_INFO_R read failed: {res!r}")
+        # rc is bytes read, one DpMsa per active stream (UniTAP's own
+        # video check treats 0 as no video).
+        msa = res[1]
+        msa_count = min(res[0] // 2, len(msa)) // self._DP_MSA_WORDS
+        if stream_id >= msa_count:
+            raise ValueError(
+                f"No MSA on DP RX stream {stream_id} ({msa_count} active)"
+            )
+        base = stream_id * self._DP_MSA_WORDS
+        h_active, v_active = msa[base + 6], msa[base + 7]
+        if h_active <= 0 or v_active <= 0:
+            raise ValueError(
+                f"DP RX stream {stream_id} MSA is {h_active}x{v_active}"
+            )
+        rc = port_io.set(
+            self._TSI_DPRX_STREAM_SELECT, stream_id, ctypes.c_uint32
+        )
+        if self._is_tsi_error(rc):
+            raise RuntimeError(f"TSI_DPRX_STREAM_SELECT failed ({rc})")
 
     def _role_set_quirks(self, role_to_set):
         self._select_role(role_to_set)
