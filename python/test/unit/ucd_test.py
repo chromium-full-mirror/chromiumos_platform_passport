@@ -207,6 +207,10 @@ class TestUcd500Server(unittest.TestCase):
         self.mock_port_tx = mock.MagicMock()
         self.mock_port_rx.video_capturer.status = UniTAP.VideoCaptureStatus.Idle
         self.mock_port_rx.video_capturer.max_stream_number = 4
+        # Read-back of the EDID most LoadEdidVideoTester tests write.
+        self.mock_port_rx.edid.read_i2c.return_value = bytearray(
+            b"\x00\xff" * 64
+        )
         self.mock_port_rx.event_capturer.status = UniTAP.EventCaptureStatus.Stop
         self.mock_port_tx.event_capturer.status = UniTAP.EventCaptureStatus.Stop
         self.mock_role.dprx = self.mock_port_rx
@@ -1563,6 +1567,30 @@ class TestUcd500Server(unittest.TestCase):
             grpc.StatusCode.INVALID_ARGUMENT,
         )
 
+    def test_load_edid_verifies_readback(self) -> None:
+        """Verifies LoadEdidVideoTester checks read_i2c() match."""
+        self._open_and_set_role()
+        edid = self.mock_port_rx.edid
+        edid.load_edid.return_value = [1]
+        expected = b"\x00\xff" * 64
+        cases = {
+            "exact match": (expected, True),
+            "match with trailing padding": (expected + b"\x00" * 128, True),
+            "empty (failed TSI_EDID_TE_INPUT read)": (b"", False),
+            "truncated": (expected[:64], False),
+            "stale factory EDID (write dropped)": (b"\xaa\xbb" * 64, False),
+        }
+        for name, (read_back, want) in cases.items():
+            with self.subTest(name):
+                edid.read_i2c.return_value = bytearray(read_back)
+                resp = self.server.LoadEdidVideoTester(
+                    video_pb2.LoadEdidVideoTesterRequest(
+                        id=FAKE_SERIAL, edid=expected, id_stream=1
+                    ),
+                    self.context,
+                )
+                self.assertEqual(resp.success, want)
+
     def test_synchronized_lock_serializes_concurrent_rpcs(self) -> None:
         """Verifies self._lock prevents overlapping RPC execution."""
         self._open_and_set_role()
@@ -1755,6 +1783,7 @@ class TestUcd500Server(unittest.TestCase):
         edid_14 = self._build_edid_with_cta_payload(
             b"\x67\x03\x0c\x00\x10\x00\xb8\x1e"
         )
+        hdmi_role.hdrx.edid.read_i2c.return_value = bytearray(edid_14)
         resp_14 = hdmi_server.LoadEdidVideoTester(
             video_pb2.LoadEdidVideoTesterRequest(
                 id=FAKE_SERIAL, edid=edid_14, id_stream=0
@@ -1804,6 +1833,7 @@ class TestUcd500Server(unittest.TestCase):
             b"\x67\x03\x0c\x00\x10\x00\xb8\x3c"
             b"\x67\xd8\x5d\xc4\x01\x78\x80\x00"
         )
+        hdmi_role.hdrx.edid.read_i2c.return_value = bytearray(edid_20)
         resp_20 = hdmi_server.LoadEdidVideoTester(
             video_pb2.LoadEdidVideoTesterRequest(
                 id=FAKE_SERIAL, edid=edid_20, id_stream=0
@@ -1826,6 +1856,7 @@ class TestUcd500Server(unittest.TestCase):
             b"\x67\x03\x0c\x00\x10\x00\xb8\x3c"
             b"\x67\xd8\x5d\xc4\x01\x78\x80\x67"
         )
+        hdmi_role.hdrx.edid.read_i2c.return_value = bytearray(edid_21)
         resp_21 = hdmi_server.LoadEdidVideoTester(
             video_pb2.LoadEdidVideoTesterRequest(
                 id=FAKE_SERIAL, edid=edid_21, id_stream=0

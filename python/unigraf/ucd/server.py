@@ -1338,7 +1338,23 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
                 path=tmp_path, load_on_device=True, stream=request.id_stream
             )
 
-        return video_pb2.LoadEdidVideoTesterResponse(success=len(ret) != 0)
+        if len(ret) == 0:
+            return video_pb2.LoadEdidVideoTesterResponse(success=False)
+
+        # UniTAP EdidSink.write_edid ignores PortIO.set() errors (e.g. writing
+        # stream > 0 while MST is disabled), so read back to confirm it landed.
+        read_back = self._port_rx.edid.read_i2c()
+        if not read_back.startswith(request.edid):
+            logging.error(
+                "EDID write verification failed on stream %d: wrote %d bytes,"
+                " read back %d bytes that do not match",
+                request.id_stream,
+                len(request.edid),
+                len(read_back),
+            )
+            return video_pb2.LoadEdidVideoTesterResponse(success=False)
+
+        return video_pb2.LoadEdidVideoTesterResponse(success=True)
 
     @staticmethod
     def _frame_to_bmp(frame) -> bytes:
