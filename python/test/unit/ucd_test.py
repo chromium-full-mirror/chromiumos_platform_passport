@@ -1955,35 +1955,226 @@ class TestUcd500Server(unittest.TestCase):
         hdmi_server.AttachVideoTester(attach, self.context)
         status.set_assert_state.reset_mock()
 
-        # Lanes unlocked (no valid source signal): never pulse.
+        # Lanes unlocked or unreported (no valid source signal): never pulse.
+        status.channel_lock = []
         read_status_at(110.0)
+        status.channel_lock = [False, False, False, False]
+        read_status_at(111.0)
         status.set_assert_state.assert_not_called()
 
         # Lanes locked but < 5s since assert: no pulse yet.
         status.channel_lock = [True, True, True, False]
-        read_status_at(103.0)
+        mock_monotonic.return_value = 200.0
+        hdmi_server.AttachVideoTester(attach, self.context)
+        status.set_assert_state.reset_mock()
+        read_status_at(203.0)
         status.set_assert_state.assert_not_called()
 
         # Lanes locked and >= 5s since assert: pulse HPD exactly once.
-        read_status_at(106.0)
+        read_status_at(206.0)
         self.assertEqual(
             status.set_assert_state.call_args_list,
             [mock.call(False), mock.call(True)],
         )
         mock_sleep.assert_called_with(hdmi_server._RX_RELATCH_HPD_LOW_SEC)
         status.set_assert_state.reset_mock()
-        read_status_at(120.0)
+        read_status_at(220.0)
+        read_status_at(226.0)
         status.set_assert_state.assert_not_called()
 
         # A failing de-assert still re-asserts HPD and raises only ValueError.
+        mock_monotonic.return_value = 230.0
         hdmi_server.AttachVideoTester(attach, self.context)
         status.set_assert_state.reset_mock()
         status.set_assert_state.side_effect = [RuntimeError("usb"), None]
-        read_status_at(130.0)
+        read_status_at(236.0)
         self.assertEqual(
             status.set_assert_state.call_args_list,
             [mock.call(False), mock.call(True)],
         )
+
+    @mock.patch("ucd.ucd422.time.sleep")
+    @mock.patch("ucd.ucd422.time.monotonic")
+    def test_ucd422_rearms_rx_relatch_after_latched_read(
+        self, mock_monotonic: mock.MagicMock, mock_sleep: mock.MagicMock
+    ) -> None:
+        """Verifies latched timing re-arms recovery on resume (b/597615517)."""
+        del mock_sleep
+        hdmi_server = ucd422.Ucd422Server()
+        hdmi_server.OpenVideoTester(
+            video_pb2.OpenVideoTesterRequest(id=FAKE_SERIAL), self.context
+        )
+        status = mock.MagicMock()
+        status.hpd_status = True
+        status.channel_lock = [True, True, True, False]
+        hdmi_server._port_rx = mock.MagicMock()
+        hdmi_server._port_rx.link.status = status
+        port_io = mock.MagicMock()
+        unlatched = (13, [0] * 13, 3)
+        port_io.get.return_value = unlatched
+        attach = video_pb2.AttachVideoTesterRequest(id=FAKE_SERIAL, attach=True)
+
+        def read_status_at(now: float) -> None:
+            mock_monotonic.return_value = now
+            with mock.patch.object(
+                hdmi_server, "_get_rx_port_io", return_value=port_io
+            ):
+                with self.assertRaises(ValueError):
+                    hdmi_server._read_stream_status(0)
+
+        def read_latched_at(now: float) -> None:
+            port_io.get.return_value = (13, [2200, 1125, 1920, 1080], 3)
+            mock_monotonic.return_value = now
+            hdmi_server._prepare_crc_stream(0, port_io)  # Passive CRC path.
+            port_io.get.return_value = unlatched
+
+        def assert_pulsed(pulsed: bool) -> None:
+            expected = [mock.call(False), mock.call(True)] if pulsed else []
+            self.assertEqual(status.set_assert_state.call_args_list, expected)
+            status.set_assert_state.reset_mock()
+
+        mock_monotonic.return_value = 100.0
+        hdmi_server.AttachVideoTester(attach, self.context)
+        status.set_assert_state.reset_mock()
+
+        # A latched read drops the assert time: the 5s window starts at the
+        # first stuck read (110.0), not at the assert (100.0).
+        read_latched_at(102.0)
+        read_status_at(110.0)
+        assert_pulsed(False)
+        read_status_at(115.5)
+        assert_pulsed(True)
+        # Disarmed: no more pulses however long it stays stuck.
+        read_status_at(120.0)
+        read_status_at(126.0)
+        assert_pulsed(False)
+
+        # A latched read re-arms (resume without HPD assert). Unlocked lanes
+        # (e.g. suspended) end the episode, so the window restarts at 166.0.
+        read_latched_at(150.0)
+        read_status_at(160.0)
+        status.channel_lock = [False] * 4
+        read_status_at(162.0)
+        status.channel_lock = [True, True, True, False]
+        read_status_at(166.0)
+        read_status_at(170.0)
+        assert_pulsed(False)
+        read_status_at(171.5)
+        assert_pulsed(True)
+        read_status_at(220.0)
+        read_status_at(226.0)
+        assert_pulsed(False)
+
+        # SetLink without a mode write does not cycle HPD: stays disarmed.
+        mock_monotonic.return_value = 230.0
+        hdmi_server.SetLinkVideoTester(
+            video_pb2.SetLinkVideoTesterRequest(id=FAKE_SERIAL), self.context
+        )
+        read_status_at(231.0)
+        read_status_at(240.0)
+        assert_pulsed(False)
+
+        def set_hdmi_mode_at(now: float) -> None:
+            mock_monotonic.return_value = now
+            hdmi_server.SetLinkVideoTester(
+                video_pb2.SetLinkVideoTesterRequest(
+                    id=FAKE_SERIAL,
+                    video_spec=video_pb2.VIDEO_SPECIFICATION_HDMI_2_0,
+                ),
+                self.context,
+            )
+
+        # A mode write cycles HPD in FW asynchronously, so it re-arms while
+        # disarmed; the window starts at the next stuck read (242.0).
+        set_hdmi_mode_at(241.0)
+        read_status_at(242.0)
+        read_status_at(246.0)
+        assert_pulsed(False)
+        read_status_at(247.5)
+        assert_pulsed(True)
+
+        # It also drops a running window (251.0), which restarts at 258.0.
+        read_latched_at(250.0)
+        read_status_at(251.0)
+        read_status_at(255.0)
+        set_hdmi_mode_at(255.5)
+        read_status_at(258.0)
+        read_status_at(262.0)
+        assert_pulsed(False)
+        read_status_at(263.5)
+        assert_pulsed(True)
+
+        # No reads for > 2x the window (suspend with lanes still locked on
+        # both sides): the window restarts instead of pulsing on resume.
+        read_latched_at(300.0)
+        read_status_at(301.0)
+        read_status_at(315.0)
+        # Each stuck read extends the watch, so 326.0 is not another gap.
+        read_status_at(319.0)
+        assert_pulsed(False)
+        read_status_at(326.0)
+        assert_pulsed(True)
+
+        # Too few locked lanes or HPD low (seen by any RPC): no source
+        # signal, so the running window ends and restarts once it is back.
+        read_latched_at(400.0)
+        read_status_at(401.0)
+        status.channel_lock = [True, True]
+        read_status_at(403.0)
+        status.channel_lock = [True, True, True, False]
+        read_status_at(407.0)
+        read_status_at(409.0)
+        assert_pulsed(False)
+        status.hpd_status = False
+        mock_monotonic.return_value = 411.0
+        resp = hdmi_server.GetStreamInfoVideoTester(
+            video_pb2.GetStreamInfoVideoTesterRequest(id=FAKE_SERIAL),
+            self.context,
+        )
+        self.assertFalse(resp.streams)
+        status.hpd_status = True
+        read_status_at(415.0)
+        # HPD dropping during a status read also ends the window.
+        status.hpd_status = False
+        read_status_at(417.0)
+        status.hpd_status = True
+        read_status_at(421.0)
+        read_status_at(425.0)
+        assert_pulsed(False)
+        read_status_at(426.5)
+        assert_pulsed(True)
+
+        # Detach disarms even after a latched read.
+        read_latched_at(500.0)
+        mock_monotonic.return_value = 501.0
+        hdmi_server.AttachVideoTester(
+            video_pb2.AttachVideoTesterRequest(id=FAKE_SERIAL, attach=False),
+            self.context,
+        )
+        status.set_assert_state.reset_mock()
+        read_status_at(502.0)
+        read_status_at(510.0)
+        assert_pulsed(False)
+
+        # An HPD pulse re-arms and starts the window at its assert (520.0).
+        mock_monotonic.return_value = 520.0
+        hdmi_server.HpdPulseVideoTester(
+            video_pb2.HpdPulseVideoTesterRequest(id=FAKE_SERIAL), self.context
+        )
+        status.set_assert_state.reset_mock()
+        read_status_at(523.0)
+        assert_pulsed(False)
+        read_status_at(526.0)
+        assert_pulsed(True)
+
+        # Selecting a role disarms even after a latched read.
+        read_latched_at(530.0)
+        hdmi_server._role = mock.MagicMock(hdrx=hdmi_server._port_rx)
+        with mock.patch.object(hdmi_server, "_select_role"):
+            hdmi_server._role_set_quirks(None)
+        read_status_at(531.0)
+        read_status_at(537.0)
+        assert_pulsed(False)
 
     @mock.patch("ucd.ucd422.time.sleep")
     def test_ucd422_unlatched_video_mode_fast_fails_without_live_capture(
@@ -4570,7 +4761,9 @@ class TestUcd500Server(unittest.TestCase):
         hdmi_server._port_rx = mock.MagicMock()
         hdmi_server._port_rx.link.status.hpd_status = True
         hdmi_server._port_rx.link.status.channel_lock = [True] * 3 + [False]
-        hdmi_server._hpd_asserted_at = time.monotonic() - 10
+        hdmi_server._rx_relatch_armed = True
+        hdmi_server._rx_relatch_since = time.monotonic() - 10
+        hdmi_server._rx_relatch_seen = time.monotonic()
         hdmi_port_io = mock.MagicMock()
         hdmi_port_io.get.return_value = (13, [0] * 13, 3)
         hdmi_server._port_rx._Port__io = hdmi_port_io

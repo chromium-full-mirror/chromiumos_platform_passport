@@ -75,6 +75,9 @@ class Ucd422Server(server.UcdServer):
     _HDMI_MODE_CHANGE_SETTLE_SEC = 2.5
     # Workaround for b/586509400, see _log_and_recover_unlatched_rx().
     _RX_RELATCH_AFTER_SEC = 5.0
+    # A longer gap since the HPD assert or previous stuck read (e.g. suspend)
+    # restarts the window.
+    _RX_RELATCH_MAX_POLL_GAP_SEC = 2 * _RX_RELATCH_AFTER_SEC
     # 1 s low left the RX stuck (b/592301384); match HpdPulseVideoTester's 3 s.
     _RX_RELATCH_HPD_LOW_SEC = 3.0
 
@@ -82,7 +85,9 @@ class Ucd422Server(server.UcdServer):
     def __init__(self):
         super().__init__("UCD-422")
         self._pending_hdmi_mode = None
-        self._hpd_asserted_at = None
+        self._rx_relatch_armed = False
+        self._rx_relatch_since = None
+        self._rx_relatch_seen = None
 
     @server.synchronized
     @log_functionality.logger
@@ -95,6 +100,10 @@ class Ucd422Server(server.UcdServer):
                 translate.GRPC_VIDEO_SPEC_TO_SDK[request.video_spec]
             )
             self._pending_hdmi_mode = None
+            # The mode write cycles HPD in FW asynchronously, so arm and start
+            # the window on the first stuck read instead of now.
+            self._rx_relatch_armed = True
+            self._rx_relatch_since = None
 
         if request.video_spec == video_pb2.VIDEO_SPECIFICATION_HDMI_2_1:
             if request.HasField("frl_mode"):
@@ -198,7 +207,10 @@ class Ucd422Server(server.UcdServer):
         if request.attach:
             self._apply_pending_hdmi_mode(settle_after_change=True)
         self._port_rx.link.status.set_assert_state(request.attach)
-        self._hpd_asserted_at = time.monotonic() if request.attach else None
+        now = time.monotonic()
+        self._rx_relatch_armed = request.attach
+        self._rx_relatch_since = now if request.attach else None
+        self._rx_relatch_seen = now
 
         return video_pb2.AttachVideoTesterResponse()
 
@@ -212,7 +224,8 @@ class Ucd422Server(server.UcdServer):
         self._apply_pending_hdmi_mode(settle_after_change=False)
         time.sleep(3)
         self._port_rx.link.status.set_assert_state(True)
-        self._hpd_asserted_at = time.monotonic()
+        self._rx_relatch_armed = True
+        self._rx_relatch_since = self._rx_relatch_seen = time.monotonic()
 
         return video_pb2.HpdPulseVideoTesterResponse()
 
@@ -347,7 +360,8 @@ class Ucd422Server(server.UcdServer):
         logging.info("Role was selected successfully.")
         self._port_rx = self._role.hdrx
         self._pending_hdmi_mode = None
-        self._hpd_asserted_at = None
+        self._rx_relatch_armed = False
+        self._rx_relatch_since = None
 
     def _has_latched_hdmi_timing(
         self, port_io, raise_on_tsi_error: bool = False
@@ -382,12 +396,17 @@ class Ucd422Server(server.UcdServer):
         """Logs RX link state on 0x0 timing and re-pulses HPD if stuck.
 
         WORKAROUND (remove once b/586509400 is fixed in UCD-422 FW):
-        in ~5% of HPD asserts the RX locks all TMDS lanes with zero errors
+        in ~5% of HPD asserts (and after source re-training without an HPD
+        assert, e.g. on resume) the RX locks all TMDS lanes with zero errors
         (the source is driving valid video) but TSI_HDRX_VIDEO_MODE_R never
         latches until the next HPD cycle. If that persists for
-        _RX_RELATCH_AFTER_SEC after an assert, pulse HPD once so the source
-        re-trains. Lanes unlocked means no valid source signal, so we do not
-        pulse then and real source/DUT failures still surface.
+        _RX_RELATCH_AFTER_SEC after an HPD assert, or after the first locked
+        stuck read since timing last latched (or after a gap longer than
+        _RX_RELATCH_MAX_POLL_GAP_SEC since the HPD assert or previous stuck
+        read, e.g. suspend), pulse HPD once so the source re-trains. Lanes
+        unlocked or HPD low means no valid source signal, so we do not pulse
+        then, the stuck episode ends, and real source/DUT failures still
+        surface.
         """
         try:
             status = self._port_rx.link.status
@@ -400,13 +419,21 @@ class Ucd422Server(server.UcdServer):
                 lanes,
                 status.error_counters,
             )
-            stuck = (
-                hpd
-                and all(lanes[:3])
-                and self._hpd_asserted_at is not None
-                and time.monotonic() - self._hpd_asserted_at
-                >= self._RX_RELATCH_AFTER_SEC
-            )
+            stuck = False
+            if not (hpd and len(lanes) >= 3 and all(lanes[:3])):
+                self._rx_relatch_since = None  # No source signal: episode over.
+            elif self._rx_relatch_armed:
+                now = time.monotonic()
+                if (
+                    self._rx_relatch_since is None
+                    or now - self._rx_relatch_seen
+                    > self._RX_RELATCH_MAX_POLL_GAP_SEC
+                ):
+                    self._rx_relatch_since = now  # First (or unwatched) read.
+                self._rx_relatch_seen = now
+                stuck = (
+                    now - self._rx_relatch_since >= self._RX_RELATCH_AFTER_SEC
+                )
         except Exception as e:  # pylint: disable=broad-except
             logging.warning("Failed to read UCD-422 RX link state: %s", e)
             return
@@ -416,7 +443,8 @@ class Ucd422Server(server.UcdServer):
             "UCD-422 RX TMDS locked but timing not latched; re-pulsing "
             "HPD once (workaround for b/586509400)"
         )
-        self._hpd_asserted_at = None  # One pulse per HPD assert.
+        self._rx_relatch_armed = False  # One pulse per stuck episode.
+        self._rx_relatch_since = None
         # Callers expect only ValueError("not available") from here.
         try:
             try:
@@ -477,6 +505,10 @@ class Ucd422Server(server.UcdServer):
             if not self._has_latched_hdmi_timing(port_io, strict):
                 self._log_and_recover_unlatched_rx(recover_hpd)
                 raise ValueError("Video is not available.")
+        # Latched: re-arm for the next stuck episode; resume re-trains TMDS
+        # without an HPD assert (b/597615517).
+        self._rx_relatch_armed = True
+        self._rx_relatch_since = None
 
     def _read_stream_status(self, stream_id: int):
         # StatusRx.__check_video() checks `result > 0` on TSI_HDRX_VIDEO_MODE_R,
@@ -518,4 +550,5 @@ class Ucd422Server(server.UcdServer):
     def _get_number_of_video_streams(self):
         if self._port_rx.link.status.hpd_status:
             return 1
+        self._rx_relatch_since = None  # HPD low ends the stuck episode.
         return 0
