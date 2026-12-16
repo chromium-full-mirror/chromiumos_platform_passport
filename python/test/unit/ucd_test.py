@@ -675,6 +675,18 @@ class TestUcd500Server(unittest.TestCase):
         self.mock_port_rx.event_capturer._EventCapturer__fw_info = rx_fw_info
         self.mock_io.get_prepared_fw_info.return_value = WEDGED_PD_FW_INFO
 
+        def _write_html(file_format, path: str) -> None:
+            del file_format
+            with open(path, "wb") as f:
+                f.write(b"<html></html>")
+
+        for ec in (
+            self.mock_port_tx.event_capturer,
+            self.mock_port_rx.event_capturer,
+        ):
+            res = ec.pop_all_elements_as_result_object.return_value
+            res.save_to_file_all_events.side_effect = _write_html
+
         self.server.StopEventCapture(
             video_pb2.StopEventCaptureRequest(
                 id=FAKE_SERIAL, generate_reports=True
@@ -3952,9 +3964,10 @@ class TestUcd500Server(unittest.TestCase):
 
         fake_parser = mock.MagicMock()
         fake_parser.__enter__.return_value = fake_parser
+        # Real libTSI always fills content; only I2C plain text may use it.
         fake_parser.parse.return_value = (
             0,
-            {"type": "HPD", "brief": "HPD Low"},
+            {"type": "HPD", "brief": "HPD Low", "content": "Device ID = 00\n"},
         )
         with mock.patch.object(
             UniTAP.libs.lib_tsi.tsi,
@@ -3973,6 +3986,126 @@ class TestUcd500Server(unittest.TestCase):
         self.assertEqual(summary.other_events, 1)
         self.assertEqual(len(summary.notable_event_briefs), 20)
         self.assertEqual(summary.notable_event_briefs[0], "HPD: HPD Low")
+        # HPD/DP fill all 20 slots, so no I2C type is parsed.
+        full_types = {c.args[0][20] for c in fake_parser.parse.call_args_list}
+        self.assertFalse(full_types & {2, 13})
+
+        # Verify I2C briefs; I2C_PLAIN_TEXT uses the libTSI content line.
+        i2c_parser = mock.MagicMock()
+        i2c_parser.__enter__.return_value = i2c_parser
+        i2c_parser.parse.side_effect = [
+            (
+                0,
+                {
+                    "type": "I2C",
+                    "brief": "EDID read",
+                    "content": "Timestamp: 0\nDevice ID: 0\n",
+                },
+            ),
+            (
+                0,
+                {
+                    "type": "INFO",
+                    "brief": "I2C Plain text",
+                    "content": "Message:\nSCDC write\n",
+                },
+            ),
+        ]
+        with mock.patch.object(
+            UniTAP.libs.lib_tsi.tsi,
+            "TSIEventParser",
+            return_value=i2c_parser,
+        ):
+            i2c_summary = self.server._summarize_events(
+                [self._make_event_packet(2), self._make_event_packet(13)]
+            )
+        self.assertEqual(i2c_summary.hdmi_i2c_events, 2)
+        self.assertEqual(
+            list(i2c_summary.notable_event_briefs),
+            ["I2C: EDID read", "INFO: SCDC write"],
+        )
+
+        # Multi-line CRLF content and wrapped I2C hex dumps keep only the
+        # stripped first line; empty content (libTSI emits "Message:\n\n")
+        # falls back to the brief.
+        i2c_parser.parse.side_effect = [
+            (
+                0,
+                {
+                    "type": "I2C",
+                    "brief": "[ACK] 00 FF \n00 00 \n",
+                    "content": "Timestamp: 0\n",
+                },
+            ),
+            (
+                0,
+                {
+                    "type": "INFO",
+                    "brief": "I2C Plain text",
+                    "content": "Message:\n Line 1  \r\nLine 2\r\n",
+                },
+            ),
+            (
+                0,
+                {
+                    "type": "INFO",
+                    "brief": "I2C Plain text",
+                    "content": "Message:\n\n",
+                },
+            ),
+            # Non-I2C briefs are left whole.
+            (0, {"type": "HPD", "brief": "HPD Low\nIRQ", "content": ""}),
+            # An empty I2C brief keeps the type instead of type=<N>.
+            (0, {"type": "I2C", "brief": "", "content": ""}),
+        ]
+        with mock.patch.object(
+            UniTAP.libs.lib_tsi.tsi,
+            "TSIEventParser",
+            return_value=i2c_parser,
+        ):
+            text_summary = self.server._summarize_events(
+                [self._make_event_packet(2)]
+                + [self._make_event_packet(13), self._make_event_packet(13)]
+                + [self._make_event_packet(3), self._make_event_packet(2)]
+            )
+        self.assertEqual(
+            list(text_summary.notable_event_briefs),
+            [
+                "I2C: [ACK] 00 FF",
+                "INFO: Line 1",
+                "INFO: I2C Plain text",
+                "HPD: HPD Low\nIRQ",
+                "I2C",
+            ],
+        )
+
+        # I2C bursts never crowd out HPD briefs, which keep buffer order.
+        fake_parser.parse.side_effect = None
+        fake_parser.parse.reset_mock()
+        with mock.patch.object(
+            UniTAP.libs.lib_tsi.tsi,
+            "TSIEventParser",
+            return_value=fake_parser,
+        ):
+            crowded = self.server._summarize_events(
+                [self._make_event_packet(3)]
+                + [self._make_event_packet(t) for t in [2, 13] * 13][:25]
+                + [self._make_event_packet(3)]
+            )
+        self.assertEqual(len(crowded.notable_event_briefs), 20)
+        parsed_types = [c.args[0][20] for c in fake_parser.parse.call_args_list]
+        self.assertEqual(parsed_types, [3] + [2, 13] * 9 + [3])
+
+        # A parser that fails to construct falls back to type=<N>.
+        with mock.patch.object(
+            UniTAP.libs.lib_tsi.tsi,
+            "TSIEventParser",
+            side_effect=RuntimeError("init boom"),
+        ):
+            init_fail = self.server._summarize_events(
+                [self._make_event_packet(11)]
+            )
+        self.assertEqual(list(init_fail.notable_event_briefs), ["type=11"])
 
         # Verify parser failure falls back to type=<N> cleanly.
         fake_parser.parse.side_effect = RuntimeError("parse boom")
@@ -5188,6 +5321,162 @@ class TestUcd500Server(unittest.TestCase):
         mock_sleep.assert_called_once()
         self.context.abort.assert_not_called()
         self.assertEqual(hdmi_port_io.get.call_count, 2)
+
+    def test_stop_event_capture_writes_fw_header_when_empty(self) -> None:
+        """Empty StopEventCapture reports still write the FW HTML header."""
+        self._open_and_set_role()
+        tx_ec = self.mock_port_tx.event_capturer
+        rx_ec = self.mock_port_rx.event_capturer
+        tx_res = tx_ec.pop_all_elements_as_result_object.return_value
+        rx_res = rx_ec.pop_all_elements_as_result_object.return_value
+        tx_res.buffer = []
+        rx_res.buffer = []
+        fw_keys = (
+            "bundle_version",
+            "app_version",
+            "frontend_version",
+            "memory_size",
+            "ucd_device",
+        )
+        # Same six keys UniTAP's EventCapturer always fills.
+        tx_res._ResultEventObject__fw_info = dict.fromkeys(fw_keys, "x") | {
+            "ucd_fw_version": "stale"
+        }
+        rx_res._ResultEventObject__fw_info = dict.fromkeys(fw_keys, "x") | {
+            "ucd_fw_version": "stale"
+        }
+        self.mock_port_tx.event_capturer._EventCapturer__fw_info = (
+            tx_res._ResultEventObject__fw_info
+        )
+        self.mock_port_rx.event_capturer._EventCapturer__fw_info = (
+            rx_res._ResultEventObject__fw_info
+        )
+        self.mock_io.get_prepared_fw_info.return_value = WEDGED_PD_FW_INFO
+
+        # Simulate UniTAP writing nothing on empty buffer.
+        tx_res.save_to_file_all_events.side_effect = None
+        rx_res.save_to_file_all_events.side_effect = None
+
+        def _fake_save_html(
+            path: str, events: list, fw_info: dict, long_type_string: bool
+        ) -> None:
+            del long_type_string
+            # Real save_to_html_file str.replace()s all six keys.
+            self.assertCountEqual(fw_info, (*fw_keys, "ucd_fw_version"))
+            self.assertTrue(all(isinstance(v, str) for v in fw_info.values()))
+            self.assertEqual(events, [])
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(
+                    f"<html>UCD FW Version: {fw_info['ucd_fw_version']}</html>"
+                )
+
+        with mock.patch.object(
+            UniTAP.dev.ports.modules.capturer.event.event_utils,
+            "save_to_html_file",
+            side_effect=_fake_save_html,
+        ) as mock_save_html:
+            resp = self.server.StopEventCapture(
+                video_pb2.StopEventCaptureRequest(
+                    id=FAKE_SERIAL, generate_reports=True
+                ),
+                self.context,
+            )
+        mock_save_html.assert_called_once()
+        self.assertIn(b"PDRX: 0.0.0, PDTX: 0.0.0", resp.dptx_capture_html)
+        self.assertEqual(resp.dprx_capture_html, b"")
+        rx_res.save_to_file_all_events.assert_not_called()
+
+        # When save_to_file_all_events already wrote HTML, fallback is skipped
+        # and an empty RX buffer still stays empty.
+        def _write_non_empty(file_format, path: str) -> None:
+            del file_format
+            with open(path, "wb") as f:
+                f.write(b"<html>non-empty</html>")
+
+        tx_res.buffer = [self._make_event_packet(3)]
+        tx_res.save_to_file_all_events.side_effect = _write_non_empty
+        rx_res.save_to_file_all_events.side_effect = _write_non_empty
+        with mock.patch.object(
+            UniTAP.dev.ports.modules.capturer.event.event_utils,
+            "save_to_html_file",
+            side_effect=_fake_save_html,
+        ) as mock_save_html:
+            non_empty = self.server.StopEventCapture(
+                video_pb2.StopEventCaptureRequest(
+                    id=FAKE_SERIAL, generate_reports=True
+                ),
+                self.context,
+            )
+        mock_save_html.assert_not_called()
+        self.assertEqual(non_empty.dptx_capture_html, b"<html>non-empty</html>")
+        self.assertEqual(non_empty.dprx_capture_html, b"")
+
+        # Same empty-buffer fallback on Ucd422Server.
+        hdmi_server = ucd422.Ucd422Server()
+        hdmi_server.OpenVideoTester(
+            video_pb2.OpenVideoTesterRequest(id=FAKE_SERIAL), self.context
+        )
+        hdmi_server._port_rx = mock.MagicMock()
+        hdmi_server._dev._TSIDevice__io.get_prepared_fw_info.return_value = (
+            "UCD-422|SN|UF: 0.0.0, HDRX: 0.0.0|FE|16"
+        )
+        # Real results share the EventCapturer's fw_info dict.
+        hdmi_fw = dict.fromkeys(fw_keys, "x") | {"ucd_fw_version": "old"}
+        hdmi_rx_res = types.SimpleNamespace(
+            buffer=[],
+            save_to_file_all_events=mock.Mock(),
+            _ResultEventObject__fw_info=hdmi_fw,
+        )
+        hdmi_ec = hdmi_server._port_rx.event_capturer
+        hdmi_ec._EventCapturer__fw_info = hdmi_fw
+        hdmi_ec.pop_all_elements_as_result_object.return_value = hdmi_rx_res
+        with mock.patch.object(
+            UniTAP.dev.ports.modules.capturer.event.event_utils,
+            "save_to_html_file",
+            side_effect=_fake_save_html,
+        ) as mock_save_html:
+            hdmi_resp = hdmi_server.StopEventCapture(
+                video_pb2.StopEventCaptureRequest(
+                    id=FAKE_SERIAL, generate_reports=True
+                ),
+                self.context,
+            )
+        mock_save_html.assert_called_once()
+        self.assertIn(b"UF: 0.0.0, HDRX: 0.0.0", hdmi_resp.hdrx_capture_html)
+
+        # Leftover bytes at path must not pass for a fresh empty report.
+        with mock.patch.object(
+            UniTAP.dev.ports.modules.capturer.event.event_utils,
+            "save_to_html_file",
+            side_effect=_fake_save_html,
+        ) as mock_save_html:
+            with ucd_server.temp_file_path(suffix=".html") as stale_path:
+                with open(stale_path, "wb") as f:
+                    f.write(b"<html>stale</html>")
+                ucd_server.UcdServer._save_event_report_html(
+                    hdmi_rx_res, stale_path
+                )
+                with open(stale_path, "rb") as f:
+                    self.assertNotIn(b"stale", f.read())
+        mock_save_html.assert_called_once()
+
+        # A non-empty buffer whose report was not written must not be
+        # replaced by a fabricated 0-event report.
+        lost_res = types.SimpleNamespace(
+            buffer=[self._make_event_packet(3)],
+            save_to_file_all_events=mock.Mock(),
+            _ResultEventObject__fw_info=hdmi_fw,
+        )
+        with mock.patch.object(
+            UniTAP.dev.ports.modules.capturer.event.event_utils,
+            "save_to_html_file",
+        ) as mock_save_html:
+            with ucd_server.temp_file_path(suffix=".html") as lost_path:
+                with self.assertRaises(RuntimeError):
+                    ucd_server.UcdServer._save_event_report_html(
+                        lost_res, lost_path
+                    )
+        mock_save_html.assert_not_called()
 
 
 if __name__ == "__main__":

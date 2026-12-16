@@ -561,21 +561,20 @@ class Ucd500Server(server.UcdServer):
             for port in (self._port_tx, self._port_rx):
                 self._update_event_capturer_fw_version(port, fw_parts[2])
 
-        with (
-            server.temp_file_path(suffix=".html") as tx_path,
-            server.temp_file_path(suffix=".html") as rx_path,
-        ):
-            capture_result_tx.save_to_file_all_events(
-                file_format=UniTAP.EventFileFormat.HTML, path=tx_path
-            )
-            capture_result_rx.save_to_file_all_events(
-                file_format=UniTAP.EventFileFormat.HTML, path=rx_path
-            )
-
-            with open(tx_path, "rb") as f_tx, open(rx_path, "rb") as f_rx:
+        with server.temp_file_path(suffix=".html") as tx_path:
+            self._save_event_report_html(capture_result_tx, tx_path)
+            with open(tx_path, "rb") as f_tx:
                 logging.info("Files were found")
                 dptx_html = f_tx.read()
-                dprx_html = f_rx.read()
+
+        # UCD-500 TX and RX share one Capturer, so capture_result_rx is empty
+        # on real hardware; skip writing a duplicate header-only dprx report.
+        dprx_html = b""
+        if capture_result_rx.buffer:
+            with server.temp_file_path(suffix=".html") as rx_path:
+                self._save_event_report_html(capture_result_rx, rx_path)
+                with open(rx_path, "rb") as f_rx:
+                    dprx_html = f_rx.read()
 
         return video_pb2.StopEventCaptureResponse(
             dptx_capture_html=dptx_html,

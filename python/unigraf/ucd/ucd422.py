@@ -339,9 +339,7 @@ class Ucd422Server(server.UcdServer):
             self._update_event_capturer_fw_version(self._port_rx, fw_parts[2])
 
         with server.temp_file_path(suffix=".html") as rx_path:
-            capture_result_rx.save_to_file_all_events(
-                file_format=UniTAP.EventFileFormat.HTML, path=rx_path
-            )
+            self._save_event_report_html(capture_result_rx, rx_path)
             with open(rx_path, "rb") as f_rx:
                 hdrx_html = f_rx.read()
 

@@ -235,7 +235,8 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
     _EVT_TYPE_DP_MSA_CHG = 11
     _EVT_TYPE_DP_VBID_CHG = 12
     _EVT_TYPE_DP_LINK_PAT = 15
-    _NOTABLE_EVENT_TYPES = frozenset(
+    _I2C_EVENT_TYPES = frozenset({_EVT_TYPE_I2C, _EVT_TYPE_I2C_PLAIN_TEXT})
+    _NOTABLE_EVENT_TYPES = _I2C_EVENT_TYPES | frozenset(
         {
             _EVT_TYPE_HPD,
             _EVT_TYPE_DP_MSA_CHG,
@@ -455,6 +456,37 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
         if isinstance(fw_dict, dict):
             # Same sanitizing UniTAP 3.12 applies before HTML substitution.
             fw_dict["ucd_fw_version"] = fw_version.replace("\r\n", "")
+
+    @staticmethod
+    def _save_event_report_html(capture_result, path: str) -> None:
+        """Saves event HTML, writing the FW header even if buffer is empty.
+
+        Raises:
+            RuntimeError: buffer has events but UniTAP wrote no HTML at path.
+        """
+        # Truncate so leftover bytes cannot pass for a fresh report below.
+        with open(path, "wb"):
+            pass
+        capture_result.save_to_file_all_events(
+            file_format=UniTAP.EventFileFormat.HTML, path=path
+        )
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            return
+        if capture_result.buffer:
+            raise RuntimeError(
+                "Event HTML report was not written despite"
+                f" {len(capture_result.buffer)} buffered events"
+            )
+        # TODO(b/597751564): Remove once UniTAP writes HTML headers for
+        # empty buffers. UniTAP 3.12 writes nothing on an empty buffer (e.g.
+        # after DrainEventCapture), dropping the FW version header.
+        event_utils = UniTAP.dev.ports.modules.capturer.event.event_utils
+        event_utils.save_to_html_file(
+            path=path,
+            events=[],
+            fw_info=capture_result._ResultEventObject__fw_info,
+            long_type_string=False,
+        )
 
     @staticmethod
     def _is_tsi_reply(res) -> bool:
@@ -807,9 +839,16 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
 
     @classmethod
     def _summarize_events(cls, events) -> video_pb2.EventCaptureSummary:
-        """Counts buffered event packets by header type and extracts briefs."""
+        """Counts buffered event packets by header type and extracts briefs.
+
+        HPD and DP link briefs take priority; HDMI I2C briefs fill only the
+        slots they leave free. Briefs stay in buffer order.
+        """
         summary = video_pb2.EventCaptureSummary()
-        notable_raw: list[tuple[int, bytes]] = []
+        # (buffer index, type, packet); I2C kept apart so DDC bursts cannot
+        # crowd HPD and DP link events out of the 20 briefs.
+        notable_raw: list[tuple[int, int, bytes]] = []
+        i2c_raw: list[tuple[int, int, bytes]] = []
 
         for ev in events:
             data = getattr(ev, "data", None)
@@ -832,20 +871,22 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
                 summary.dp_link_pattern_events += 1
             elif ptype == UcdServer._EVT_TYPE_DP_AUX:
                 summary.dp_aux_events += 1
-            elif ptype in (
-                UcdServer._EVT_TYPE_I2C,
-                UcdServer._EVT_TYPE_I2C_PLAIN_TEXT,
-            ):
+            elif ptype in UcdServer._I2C_EVENT_TYPES:
                 summary.hdmi_i2c_events += 1
             else:
                 summary.other_events += 1
 
-            if (
-                ptype in UcdServer._NOTABLE_EVENT_TYPES
-                and len(notable_raw) < UcdServer._MAX_NOTABLE_EVENT_BRIEFS
-            ):
-                notable_raw.append((ptype, raw_bytes))
+            if ptype in UcdServer._NOTABLE_EVENT_TYPES:
+                bucket = (
+                    i2c_raw
+                    if ptype in UcdServer._I2C_EVENT_TYPES
+                    else notable_raw
+                )
+                if len(bucket) < UcdServer._MAX_NOTABLE_EVENT_BRIEFS:
+                    bucket.append((summary.total_events, ptype, raw_bytes))
 
+        free = UcdServer._MAX_NOTABLE_EVENT_BRIEFS - len(notable_raw)
+        notable_raw = sorted(notable_raw + i2c_raw[:free])
         if notable_raw:
             briefs: list[str] = []
             try:
@@ -863,7 +904,7 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
                     parser_cls = tsi_mod.TSIEventParser
 
                 with parser_cls() as parser:
-                    for ptype, raw_bytes in notable_raw:
+                    for _, ptype, raw_bytes in notable_raw:
                         brief = ""
                         try:
                             res = parser.parse(raw_bytes, to_dict=True)
@@ -876,6 +917,15 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
                                 ev_brief = str(
                                     res[1].get("brief") or ""
                                 ).strip()
+                                if ptype == cls._EVT_TYPE_I2C_PLAIN_TEXT:
+                                    # libTSI: brief is the constant "I2C
+                                    # Plain text"; content is "Message:\n.."
+                                    msg = str(res[1].get("content") or "")
+                                    msg = msg.removeprefix("Message:").strip()
+                                    ev_brief = msg or ev_brief
+                                # libTSI wraps I2C hex dumps every 16 bytes.
+                                if ev_brief and ptype in cls._I2C_EVENT_TYPES:
+                                    ev_brief = ev_brief.splitlines()[0].strip()
                                 brief = ": ".join(
                                     part for part in (ev_type, ev_brief) if part
                                 )
@@ -883,7 +933,7 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
                             brief = ""
                         briefs.append(brief or f"type={ptype}")
             except Exception:  # pylint: disable=broad-except
-                briefs = [f"type={ptype}" for ptype, _ in notable_raw]
+                briefs = [f"type={ptype}" for _, ptype, _ in notable_raw]
             summary.notable_event_briefs.extend(briefs)
 
         return summary
