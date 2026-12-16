@@ -2219,58 +2219,81 @@ class TestUcd500Server(unittest.TestCase):
         hdmi_server.AttachVideoTester(attach, self.context)
         status.set_assert_state.reset_mock()
 
-        # Unlocked or bad 0x810 replies: never pulse, and end a running
-        # episode window (an exception would leave it set).
-        for bad_reply in (
-            (4, 0xDF40087),
-            (4, 0x0),
-            (4, 0x30),  # Only lanes 0-1 locked.
-            (-1, 0x70),
-            (4,),
-            (4, None),
+        # Unlocked or bad 0x810 replies: never pulse, end a running episode
+        # window (an exception would leave it set), and log the raw reply.
+        for bad_reply, expected_raw in (
+            ((4, 0xDF40087), "0xdf40087"),
+            ((4, 0x0), "0x0"),
+            ((4, 0x30), "0x30"),  # Only lanes 0-1 locked.
+            ((-1, 0x70), "(-1, 112)"),
+            ((4,), "(4,)"),
+            ((4, None), "(4, None)"),
+            ((4, True), "(4, True)"),
         ):
             link_reply = bad_reply
             # 6 s into the window: a false "locked" would pulse HPD now.
             hdmi_server._rx_relatch_since = 104.0
             hdmi_server._rx_relatch_seen = 109.0
-            read_status_at(110.0)
+            with self.assertLogs(level="WARNING") as cm:
+                read_status_at(110.0)
             status.set_assert_state.assert_not_called()
             self.assertIsNone(hdmi_server._rx_relatch_since)
+            self.assertTrue(
+                any(
+                    f"link_status={expected_raw} tmds_locked=False" in msg
+                    for msg in cm.output
+                ),
+                cm.output,
+            )
 
         # HDMI_1_4 with channel_lock unlocked: must not query 0x810 or pulse.
         status.hdmi_mode = UniTAP.HdmiModeRx.HDMI_1_4
         link_reply = (4, 0xDF400F7)
         port_io.get.reset_mock()
-        read_status_at(112.0)
+        with self.assertLogs(level="WARNING") as cm:
+            read_status_at(112.0)
         status.set_assert_state.assert_not_called()
         for call_args in port_io.get.call_args_list:
             self.assertNotEqual(call_args.args[0], 0x810)
+        self.assertFalse(any("link_status=" in msg for msg in cm.output))
 
         # HDMI_2_1 with FRL channel_lock already True: must not query 0x810.
         status.hdmi_mode = UniTAP.HdmiModeRx.HDMI_2_1
         status.channel_lock = [True, True, True, True]
         port_io.get.reset_mock()
-        read_status_at(113.0)
+        with self.assertLogs(level="WARNING") as cm:
+            read_status_at(113.0)
         status.set_assert_state.assert_not_called()
         for call_args in port_io.get.call_args_list:
             self.assertNotEqual(call_args.args[0], 0x810)
+        self.assertFalse(any("link_status=" in msg for msg in cm.output))
 
         # HDMI_2_1 with HPD low: must not query 0x810 or pulse.
         status.hpd_status = False
         status.channel_lock = [False, False, False, False]
         port_io.get.reset_mock()
-        read_status_at(114.0)
+        with self.assertLogs(level="WARNING") as cm:
+            read_status_at(114.0)
         status.set_assert_state.assert_not_called()
         for call_args in port_io.get.call_args_list:
             self.assertNotEqual(call_args.args[0], 0x810)
         self.assertIsNone(hdmi_server._rx_relatch_since)
+        self.assertFalse(any("link_status=" in msg for msg in cm.output))
 
         # HDMI_2_1 with 0x810 TMDS lanes 0-2 locked (0xDF400F7): first locked
         # stuck read starts the 5s window, second at +5s pulses HPD once.
         status.hpd_status = True
-        read_status_at(115.0)
+        with self.assertLogs(level="WARNING") as cm:
+            read_status_at(115.0)
         status.set_assert_state.assert_not_called()
         self.assertEqual(hdmi_server._rx_relatch_since, 115.0)
+        self.assertTrue(
+            any(
+                "link_status=0xdf400f7 tmds_locked=True" in msg
+                for msg in cm.output
+            ),
+            cm.output,
+        )
         read_status_at(120.0)
         self.assertEqual(
             status.set_assert_state.call_args_list,

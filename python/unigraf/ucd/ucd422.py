@@ -471,16 +471,25 @@ class Ucd422Server(server.UcdServer):
     def _has_locked_tmds_lanes(self, port_io) -> bool:
         """True if raw TSI_HDRX_LINK_STATUS_R has TMDS lanes 0-2 locked.
 
+        Logs the raw 0x810 reply on every fallback read for triage. Returns
         False if the TSI read fails or returns a non-int (b/597755186).
         """
         res = port_io.get(self._TSI_HDRX_LINK_STATUS_R, ctypes.c_uint32)
         mask = self._HDMI_TMDS_LANE_LOCK_MASK
-        return (
+        valid = (
             self._is_tsi_reply(res)
             and res[0] >= 0
             and isinstance(res[1], int)
-            and res[1] & mask == mask
+            and not isinstance(res[1], bool)
         )
+        locked = valid and res[1] & mask == mask
+        raw_str = f"{res[1]:#x}" if valid else repr(res)
+        logging.warning(
+            "UCD-422 HDMI_2_1 raw 0x810 link_status=%s tmds_locked=%s",
+            raw_str,
+            locked,
+        )
+        return locked
 
     def _has_zero_stream_timing(self, stream) -> bool:
         """Returns True if the stream reports non-positive active timing."""
