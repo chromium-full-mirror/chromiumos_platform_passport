@@ -69,6 +69,10 @@ class Ucd422Server(server.UcdServer):
     """
 
     _TSI_HDRX_VIDEO_MODE_R = 0x817
+    # Workaround for b/597755186: UniTAP StatusRx.channel_lock in HDMI_2_1
+    # reads only FRL bits (13..16), missing TMDS fallback bits (4..6).
+    _TSI_HDRX_LINK_STATUS_R = 0x810
+    _HDMI_TMDS_LANE_LOCK_MASK = 0x70
     _HDMI_VIDEO_MODE_DWORD_COUNT = 13
     _HDMI_TIMING_RELATCH_WAIT_SEC = 0.25
     _HDMI_STREAM_ZERO_TIMING_RETRIES = 2
@@ -392,7 +396,7 @@ class Ucd422Server(server.UcdServer):
         # HdmiVideoMode layout: [h_total, v_total, h_active, v_active, ...]
         return dwords[2] > 0 and dwords[3] > 0
 
-    def _log_and_recover_unlatched_rx(self, recover_hpd: bool) -> None:
+    def _log_and_recover_unlatched_rx(self, recover_hpd: bool, port_io) -> None:
         """Logs RX link state on 0x0 timing and re-pulses HPD if stuck.
 
         WORKAROUND (remove once b/586509400 is fixed in UCD-422 FW):
@@ -406,21 +410,30 @@ class Ucd422Server(server.UcdServer):
         read, e.g. suspend), pulse HPD once so the source re-trains. Lanes
         unlocked or HPD low means no valid source signal, so we do not pulse
         then, the stuck episode ends, and real source/DUT failures still
-        surface.
+        surface. In HDMI_2_1 mode, falls back to raw TMDS lock bits (4..6)
+        for b/597755186.
         """
         try:
             status = self._port_rx.link.status
             hpd = status.hpd_status
+            hdmi_mode = status.hdmi_mode
             lanes = status.channel_lock
             logging.warning(
                 "UCD-422 RX timing 0x0: hpd=%s mode=%s lane_lock=%s err=%s",
                 hpd,
-                status.hdmi_mode,
+                hdmi_mode,
                 lanes,
                 status.error_counters,
             )
+            lanes_locked = len(lanes) >= 3 and all(lanes[:3])
+            if (
+                hpd
+                and not lanes_locked
+                and hdmi_mode == UniTAP.HdmiModeRx.HDMI_2_1
+            ):
+                lanes_locked = self._has_locked_tmds_lanes(port_io)
             stuck = False
-            if not (hpd and len(lanes) >= 3 and all(lanes[:3])):
+            if not (hpd and lanes_locked):
                 self._rx_relatch_since = None  # No source signal: episode over.
             elif self._rx_relatch_armed:
                 now = time.monotonic()
@@ -454,6 +467,20 @@ class Ucd422Server(server.UcdServer):
                 status.set_assert_state(True)  # Never leave HPD low.
         except Exception as e:  # pylint: disable=broad-except
             logging.warning("UCD-422 HPD re-pulse failed: %s", e)
+
+    def _has_locked_tmds_lanes(self, port_io) -> bool:
+        """True if raw TSI_HDRX_LINK_STATUS_R has TMDS lanes 0-2 locked.
+
+        False if the TSI read fails or returns a non-int (b/597755186).
+        """
+        res = port_io.get(self._TSI_HDRX_LINK_STATUS_R, ctypes.c_uint32)
+        mask = self._HDMI_TMDS_LANE_LOCK_MASK
+        return (
+            self._is_tsi_reply(res)
+            and res[0] >= 0
+            and isinstance(res[1], int)
+            and res[1] & mask == mask
+        )
 
     def _has_zero_stream_timing(self, stream) -> bool:
         """Returns True if the stream reports non-positive active timing."""
@@ -503,7 +530,7 @@ class Ucd422Server(server.UcdServer):
         if not latched:
             time.sleep(self._HDMI_TIMING_RELATCH_WAIT_SEC)
             if not self._has_latched_hdmi_timing(port_io, strict):
-                self._log_and_recover_unlatched_rx(recover_hpd)
+                self._log_and_recover_unlatched_rx(recover_hpd, port_io)
                 raise ValueError("Video is not available.")
         # Latched: re-arm for the next stuck episode; resume re-trains TMDS
         # without an HPD assert (b/597615517).

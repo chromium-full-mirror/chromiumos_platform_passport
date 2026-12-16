@@ -2177,6 +2177,110 @@ class TestUcd500Server(unittest.TestCase):
         assert_pulsed(False)
 
     @mock.patch("ucd.ucd422.time.sleep")
+    @mock.patch("ucd.ucd422.time.monotonic")
+    def test_ucd422_relatches_hdmi21_tmds_fallback(
+        self, mock_monotonic: mock.MagicMock, mock_sleep: mock.MagicMock
+    ) -> None:
+        """Verifies HDMI_2_1 raw TMDS lane-lock fallback (b/597755186)."""
+        del mock_sleep
+        hdmi_server = ucd422.Ucd422Server()
+        hdmi_server.OpenVideoTester(
+            video_pb2.OpenVideoTesterRequest(id=FAKE_SERIAL), self.context
+        )
+        status = mock.MagicMock()
+        status.hpd_status = True
+        status.hdmi_mode = UniTAP.HdmiModeRx.HDMI_2_1
+        status.channel_lock = [False, False, False, False]
+        hdmi_server._port_rx = mock.MagicMock()
+        hdmi_server._port_rx.link.status = status
+        attach = video_pb2.AttachVideoTesterRequest(id=FAKE_SERIAL, attach=True)
+
+        link_reply = (4, 0xDF400F7)
+
+        def fake_get(reg, *_args):
+            if reg == hdmi_server._TSI_HDRX_VIDEO_MODE_R:
+                return (13, [0] * 13, 3)
+            if reg == 0x810:
+                return link_reply
+            raise AssertionError(f"Unexpected register read: {reg:#x}")
+
+        port_io = mock.MagicMock()
+        port_io.get.side_effect = fake_get
+
+        def read_status_at(now: float) -> None:
+            mock_monotonic.return_value = now
+            with mock.patch.object(
+                hdmi_server, "_get_rx_port_io", return_value=port_io
+            ):
+                with self.assertRaises(ValueError):
+                    hdmi_server._read_stream_status(0)
+
+        mock_monotonic.return_value = 100.0
+        hdmi_server.AttachVideoTester(attach, self.context)
+        status.set_assert_state.reset_mock()
+
+        # Unlocked or bad 0x810 replies: never pulse, and end a running
+        # episode window (an exception would leave it set).
+        for bad_reply in (
+            (4, 0xDF40087),
+            (4, 0x0),
+            (4, 0x30),  # Only lanes 0-1 locked.
+            (-1, 0x70),
+            (4,),
+            (4, None),
+        ):
+            link_reply = bad_reply
+            # 6 s into the window: a false "locked" would pulse HPD now.
+            hdmi_server._rx_relatch_since = 104.0
+            hdmi_server._rx_relatch_seen = 109.0
+            read_status_at(110.0)
+            status.set_assert_state.assert_not_called()
+            self.assertIsNone(hdmi_server._rx_relatch_since)
+
+        # HDMI_1_4 with channel_lock unlocked: must not query 0x810 or pulse.
+        status.hdmi_mode = UniTAP.HdmiModeRx.HDMI_1_4
+        link_reply = (4, 0xDF400F7)
+        port_io.get.reset_mock()
+        read_status_at(112.0)
+        status.set_assert_state.assert_not_called()
+        for call_args in port_io.get.call_args_list:
+            self.assertNotEqual(call_args.args[0], 0x810)
+
+        # HDMI_2_1 with FRL channel_lock already True: must not query 0x810.
+        status.hdmi_mode = UniTAP.HdmiModeRx.HDMI_2_1
+        status.channel_lock = [True, True, True, True]
+        port_io.get.reset_mock()
+        read_status_at(113.0)
+        status.set_assert_state.assert_not_called()
+        for call_args in port_io.get.call_args_list:
+            self.assertNotEqual(call_args.args[0], 0x810)
+
+        # HDMI_2_1 with HPD low: must not query 0x810 or pulse.
+        status.hpd_status = False
+        status.channel_lock = [False, False, False, False]
+        port_io.get.reset_mock()
+        read_status_at(114.0)
+        status.set_assert_state.assert_not_called()
+        for call_args in port_io.get.call_args_list:
+            self.assertNotEqual(call_args.args[0], 0x810)
+        self.assertIsNone(hdmi_server._rx_relatch_since)
+
+        # HDMI_2_1 with 0x810 TMDS lanes 0-2 locked (0xDF400F7): first locked
+        # stuck read starts the 5s window, second at +5s pulses HPD once.
+        status.hpd_status = True
+        read_status_at(115.0)
+        status.set_assert_state.assert_not_called()
+        self.assertEqual(hdmi_server._rx_relatch_since, 115.0)
+        read_status_at(120.0)
+        self.assertEqual(
+            status.set_assert_state.call_args_list,
+            [mock.call(False), mock.call(True)],
+        )
+        status.set_assert_state.reset_mock()
+        read_status_at(126.0)
+        status.set_assert_state.assert_not_called()
+
+    @mock.patch("ucd.ucd422.time.sleep")
     def test_ucd422_unlatched_video_mode_fast_fails_without_live_capture(
         self, mock_sleep: mock.MagicMock
     ) -> None:
