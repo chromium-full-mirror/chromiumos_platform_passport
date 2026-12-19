@@ -1559,30 +1559,80 @@ class UcdServer(video_pb2_grpc.VideoTesterServiceServicer):
         self._ensure_video_capturer_idle()
 
     def _set_hdcp_rx_capable(self, capable: bool) -> None:
-        """Sets HDCP 1.x and 2.x sink capability on the receiver port.
+        """Sets HDCP 1.x and 2.x sink capability and keys on the RX port.
 
-        Takes effect on the DUT's next HDCP authentication (i.e. next hotplug).
-        Disabling is best effort so it never breaks role selection or link
-        setup; enabling raises, as an HDCP test can't run without it.
+        Enabling loads production keys before marking the sink capable (the
+        order UniTAP's HdcpSinkConfig.set executes). Disabling unloads keys
+        and clears sink capability. Takes effect on the DUT's next HDCP
+        authentication (i.e. next hotplug).
+
+        Enabling reads each version back, since UniTAP drops TSI errors and
+        only warns on missing HDCP hardware or keys; a version without HDCP
+        hardware is skipped. It raises RuntimeError if the RX port is not
+        set, no version has HDCP hardware, or a version does not read back
+        capable with production keys (after a best-effort disable of both);
+        an HDCP test can't run without it.
+
+        Disabling is best effort and not read back, so it never breaks role
+        selection or link setup; it warns only on errors UniTAP raises.
         """
         if self._port_rx is None:
-            return
-        try:
-            for cfg_cls in (
-                UniTAP.HdcpRxConfig.Config1x,
-                UniTAP.HdcpRxConfig.Config2x,
-            ):
-                cfg = cfg_cls()
-                cfg.capable = capable
-                self._port_rx.hdcp.config.set(cfg)
-        except Exception as e:  # pylint: disable=broad-except
             if capable:
-                raise
-            logging.warning(
-                "Failed to disable HDCP sink capability on UCD: %s", e
-            )
+                raise RuntimeError(
+                    "UCD RX port is not set; cannot enable HDCP."
+                )
             return
-        logging.info("Set HDCP sink capability on UCD RX port to %s.", capable)
+        specs = (
+            (UniTAP.HdcpRxConfig.Config1x, UniTAP.HdcpSink1XKeys),
+            (UniTAP.HdcpRxConfig.Config2x, UniTAP.HdcpSink2XKeys),
+        )
+        failed = False
+        enabled = False
+        for cfg_cls, keys_enum in specs:
+            cfg = cfg_cls()
+            cfg.keys = keys_enum.Production if capable else keys_enum.Unload
+            cfg.capable = capable
+            try:
+                self._port_rx.hdcp.config.set(cfg)
+                if not capable:
+                    # shortcut: UniTAP's status read drops TSI errors (a dead
+                    # tester reads as cleared) and can't decode 1.x "no keys",
+                    # so disable is unverified; decode the raw status
+                    # registers if a stuck HDCP sink is ever seen.
+                    continue
+                try:
+                    actual = self._port_rx.hdcp.config.get(cfg_cls)
+                except ValueError as e:
+                    # 1.x key bits 0 (no keys) have no HdcpSink1XKeys value.
+                    raise RuntimeError(
+                        f"UCD HDCP sink ({cfg_cls.__name__}) has no keys."
+                    ) from e
+                if actual is None:
+                    continue  # No HDCP hardware for this version.
+                if not actual.capable or actual.keys != cfg.keys:
+                    raise RuntimeError(
+                        f"UCD HDCP sink ({cfg_cls.__name__}) read back"
+                        f" capable={actual.capable} keys={actual.keys!r},"
+                        f" want capable=True keys={cfg.keys!r}."
+                    )
+                enabled = True
+            except Exception as e:  # pylint: disable=broad-except
+                if capable:
+                    # Don't leave the other version enabled after a failure.
+                    self._set_hdcp_rx_capable(False)
+                    raise
+                failed = True
+                logging.warning(
+                    "Failed to disable HDCP sink capability (%s) on UCD: %s",
+                    cfg_cls.__name__,
+                    e,
+                )
+        if capable and not enabled:
+            raise RuntimeError("UCD RX port has no HDCP sink hardware.")
+        if not failed:
+            logging.info(
+                "Set HDCP sink capability on UCD RX port to %s.", capable
+            )
 
     # =========== Common gRPC Methods ===========
     def _scan_matching_testers(

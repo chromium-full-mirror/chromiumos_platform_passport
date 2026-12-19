@@ -125,18 +125,31 @@ except ModuleNotFoundError:
     class _Config1x:
 
         def __init__(self):
-            self.capable = True
+            self.capable = None
             self.keys = None
 
     class _Config2x:
 
         def __init__(self):
-            self.capable = True
+            self.capable = None
             self.keys = None
 
     class _HdcpRxConfig:
         Config1x = _Config1x
         Config2x = _Config2x
+
+    class _HdcpSink1XKeys(enum.IntEnum):
+        Unknown = -1
+        Test = 0x001
+        Production = 0x002
+        Unload = 0x003
+
+    class _HdcpSink2XKeys(enum.IntEnum):
+        Unknown = -1
+        TestR1 = 0x000
+        TestR2 = 0x001
+        Production = 0x002
+        Unload = 0x003
 
     class _VideoFrameDSC:
         pass
@@ -152,6 +165,8 @@ except ModuleNotFoundError:
     unitap_stub.VideoCaptureStatus = _VideoCaptureStatus
     unitap_stub.EventCaptureStatus = _EventCaptureStatus
     unitap_stub.HdcpRxConfig = _HdcpRxConfig
+    unitap_stub.HdcpSink1XKeys = _HdcpSink1XKeys
+    unitap_stub.HdcpSink2XKeys = _HdcpSink2XKeys
     unitap_stub.dev.UCD422.HDMISourceHDMISink = _HDMISourceHDMISink
     unitap_stub.dev.UCD500.USBCSourceUSBCSink = _USBCSourceUSBCSink
     unitap_stub.dev.UCD500.DPSourceUSBCSink = _DPSourceUSBCSink
@@ -244,6 +259,7 @@ class TestUcd500Server(unittest.TestCase):
         )
         self.mock_port_rx.event_capturer.status = UniTAP.EventCaptureStatus.Stop
         self.mock_port_tx.event_capturer.status = UniTAP.EventCaptureStatus.Stop
+        self.mock_port_rx.hdcp.config.get.side_effect = self._last_hdcp_config
         self.mock_role.dprx = self.mock_port_rx
         self.mock_role.dptx = self.mock_port_tx
         self.mock_role.pdcrx = mock.MagicMock()
@@ -255,6 +271,13 @@ class TestUcd500Server(unittest.TestCase):
         self.mock_save_frame = self.enterContext(
             mock.patch("ucd.server.UniTAP.utils.video_frame_save_to_file")
         )
+
+    def _last_hdcp_config(self, cfg_cls):
+        """Fake HDCP config read-back: the last config written of cfg_cls."""
+        for call in reversed(self.mock_port_rx.hdcp.config.set.call_args_list):
+            if isinstance(call.args[0], cfg_cls):
+                return call.args[0]
+        return None
 
     def _open_and_set_role(self) -> None:
         """Helper to open the fake UCD-500 and select USBCSourceUSBCSink."""
@@ -3492,32 +3515,62 @@ class TestUcd500Server(unittest.TestCase):
             mock_ioctl_16a6.assert_called_once_with(77, 21780, 0)
 
     def test_activate_role_disables_hdcp_rx(self) -> None:
-        """Verifies setting a role disables HDCP 1.x and 2.x on the RX port."""
+        """Verifies setting a role disables HDCP 1.x/2.x and unloads keys."""
         self.mock_port_rx.hdcp.config.set.reset_mock()
         self._open_and_set_role()
 
-        # Both 1.x and 2.x config calls must be made with capable=False.
+        # Both 1.x and 2.x config calls must clear capable and unload keys.
         self.assertEqual(self.mock_port_rx.hdcp.config.set.call_count, 2)
-        configs = [
+        cfg_1x, cfg_2x = [
             call.args[0]
             for call in self.mock_port_rx.hdcp.config.set.call_args_list
         ]
-        self.assertTrue(all(not getattr(c, "capable", True) for c in configs))
+        self.assertIsInstance(cfg_1x, ucd_server.UniTAP.HdcpRxConfig.Config1x)
+        self.assertIs(cfg_1x.capable, False)
+        self.assertEqual(cfg_1x.keys, ucd_server.UniTAP.HdcpSink1XKeys.Unload)
+        self.assertIsInstance(cfg_2x, ucd_server.UniTAP.HdcpRxConfig.Config2x)
+        self.assertIs(cfg_2x.capable, False)
+        self.assertEqual(cfg_2x.keys, ucd_server.UniTAP.HdcpSink2XKeys.Unload)
 
     def test_disable_hdcp_rx_handles_exception_gracefully(self) -> None:
-        """Verifies failure to disable HDCP logs warning without raising."""
-        self.mock_port_rx.hdcp.config.set.side_effect = RuntimeError(
-            "Hardware communication failed"
+        """Verifies failure on 1.x disable logs warning and still tries 2.x."""
+        self.mock_port_rx.hdcp.config.set.reset_mock()
+        self.mock_port_rx.hdcp.config.set.side_effect = [
+            RuntimeError("Hardware communication failed"),
+            None,
+        ]
+        try:
+            with self.assertLogs(level="INFO") as logs:
+                self._open_and_set_role()
+        finally:
+            self.mock_port_rx.hdcp.config.set.side_effect = None
+        output = "\n".join(logs.output)
+        self.assertRegex(
+            output, r"Failed to disable HDCP sink capability \(_?Config1x\)"
         )
-        with self.assertLogs(level="WARNING") as logs:
-            self._open_and_set_role()
-        self.assertIn("Failed to disable HDCP", "\n".join(logs.output))
-        self.mock_port_rx.hdcp.config.set.side_effect = None
+        self.assertNotIn("Set HDCP sink capability", output)
+        self.assertEqual(self.mock_port_rx.hdcp.config.set.call_count, 2)
+        cfg_2x = self.mock_port_rx.hdcp.config.set.call_args_list[1].args[0]
+        self.assertIsInstance(cfg_2x, ucd_server.UniTAP.HdcpRxConfig.Config2x)
+        self.assertIs(cfg_2x.capable, False)
+        self.assertEqual(cfg_2x.keys, ucd_server.UniTAP.HdcpSink2XKeys.Unload)
 
     def test_set_link_video_tester_hdcp_capable(self) -> None:
-        """Verifies SetLinkVideoTester toggles HDCP 1.x and 2.x capability."""
+        """Verifies SetLinkVideoTester toggles HDCP capability and keys."""
         self._open_and_set_role()
-        for capable in (True, False):
+        cases = (
+            (
+                True,
+                ucd_server.UniTAP.HdcpSink1XKeys.Production,
+                ucd_server.UniTAP.HdcpSink2XKeys.Production,
+            ),
+            (
+                False,
+                ucd_server.UniTAP.HdcpSink1XKeys.Unload,
+                ucd_server.UniTAP.HdcpSink2XKeys.Unload,
+            ),
+        )
+        for capable, expected_1x_keys, expected_2x_keys in cases:
             self.mock_port_rx.hdcp.config.set.reset_mock()
             req = video_pb2.SetLinkVideoTesterRequest(
                 id=FAKE_SERIAL, hdcp_capable=capable
@@ -3528,7 +3581,17 @@ class TestUcd500Server(unittest.TestCase):
                 for call in self.mock_port_rx.hdcp.config.set.call_args_list
             ]
             self.assertEqual(len(configs), 2)
-            self.assertTrue(all(c.capable == capable for c in configs))
+            cfg_1x, cfg_2x = configs
+            self.assertIsInstance(
+                cfg_1x, ucd_server.UniTAP.HdcpRxConfig.Config1x
+            )
+            self.assertIs(cfg_1x.capable, capable)
+            self.assertEqual(cfg_1x.keys, expected_1x_keys)
+            self.assertIsInstance(
+                cfg_2x, ucd_server.UniTAP.HdcpRxConfig.Config2x
+            )
+            self.assertIs(cfg_2x.capable, capable)
+            self.assertEqual(cfg_2x.keys, expected_2x_keys)
 
     def test_set_link_video_tester_hdcp_enable_failure_raises(self) -> None:
         """Verifies a failed HDCP enable surfaces instead of passing silently."""
@@ -3540,6 +3603,117 @@ class TestUcd500Server(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.server.SetLinkVideoTester(req, self.context)
         self.mock_port_rx.hdcp.config.set.side_effect = None
+
+    def _fake_hdcp_read_back(self, cfg_1x_state, cfg_2x_state):
+        """Fakes config.get: a state is None, a ValueError, or (capable, keys).
+
+        "echo" returns the last config written for that version.
+        """
+        unitap = ucd_server.UniTAP
+
+        def get(cfg_cls):
+            state = (
+                cfg_1x_state
+                if cfg_cls is unitap.HdcpRxConfig.Config1x
+                else cfg_2x_state
+            )
+            if state == "echo":
+                return self._last_hdcp_config(cfg_cls)
+            if isinstance(state, Exception):
+                raise state
+            if state is None:
+                return None
+            cfg = cfg_cls()
+            cfg.capable, cfg.keys = state
+            return cfg
+
+        self.mock_port_rx.hdcp.config.get.side_effect = get
+
+    def test_hdcp_enable_read_back_mismatch_raises_and_disables(self) -> None:
+        """Verifies enable raises, then unloads both, on any bad read-back."""
+        keys_1x = ucd_server.UniTAP.HdcpSink1XKeys
+        keys_2x = ucd_server.UniTAP.HdcpSink2XKeys
+        # A failure after an enable write rolls back: two disable writes.
+        rolled_back_at_2x = [True, True, False, False]
+        rolled_back_at_1x = [True, False, False]
+        cases = (
+            # (name, 1.x read-back, 2.x read-back, error, capable per write)
+            (
+                "2x not capable",
+                "echo",
+                (0, keys_2x.Production),
+                "Config2x",
+                rolled_back_at_2x,
+            ),
+            (
+                "2x wrong keys",
+                "echo",
+                (1, keys_2x.Unload),
+                "Config2x",
+                rolled_back_at_2x,
+            ),
+            (
+                "1x keys unreadable",
+                ValueError("0 is not a valid HdcpSink1XKeys"),
+                "echo",
+                "Config1x",
+                rolled_back_at_1x,
+            ),
+            (
+                "1x wrong keys",
+                (1, keys_1x.Test),
+                "echo",
+                "Config1x",
+                rolled_back_at_1x,
+            ),
+            ("no HDCP hardware", None, None, "no HDCP sink", [True, True]),
+        )
+        self._open_and_set_role()
+        req = video_pb2.SetLinkVideoTesterRequest(
+            id=FAKE_SERIAL, hdcp_capable=True
+        )
+        try:
+            for name, state_1x, state_2x, error, writes_capable in cases:
+                with self.subTest(name):
+                    self.mock_port_rx.hdcp.config.set.reset_mock()
+                    self._fake_hdcp_read_back(state_1x, state_2x)
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        self.server.SetLinkVideoTester(req, self.context)
+                    calls = self.mock_port_rx.hdcp.config.set.call_args_list
+                    self.assertEqual(
+                        [call.args[0].capable for call in calls],
+                        writes_capable,
+                    )
+        finally:
+            self.mock_port_rx.hdcp.config.get.side_effect = (
+                self._last_hdcp_config
+            )
+
+    def test_hdcp_enable_succeeds_on_2x_only_tester(self) -> None:
+        """Verifies enable skips a version without HDCP hardware."""
+        self._open_and_set_role()
+        self._fake_hdcp_read_back(None, "echo")
+        try:
+            self.server._set_hdcp_rx_capable(True)
+        finally:
+            self.mock_port_rx.hdcp.config.get.side_effect = (
+                self._last_hdcp_config
+            )
+
+    def test_hdcp_disable_skips_read_back(self) -> None:
+        """Verifies disable doesn't trust UniTAP's unreliable read-back."""
+        self._open_and_set_role()
+        self.mock_port_rx.hdcp.config.get.reset_mock()
+        self.server._set_hdcp_rx_capable(False)
+        self.mock_port_rx.hdcp.config.get.assert_not_called()
+
+    def test_hdcp_enable_without_rx_port_raises(self) -> None:
+        """Verifies enabling HDCP raises when the RX port is not set."""
+        self._open_and_set_role()
+        self.server._port_rx = None
+        with self.assertRaises(RuntimeError):
+            self.server._set_hdcp_rx_capable(True)
+        self.server._set_hdcp_rx_capable(False)
 
     def test_set_link_video_tester_without_hdcp_field_keeps_hdcp(self) -> None:
         """Verifies SetLinkVideoTester leaves HDCP alone when unset."""
